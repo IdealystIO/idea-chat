@@ -289,6 +289,20 @@ CREATE TABLE moderation_actions (
 CREATE INDEX ON moderation_actions (space_id, target_id, created_at DESC);
 ```
 
+### Pinned messages
+
+Migration `0010_pins.sql`. A message is pinned at most once; deleting it takes its pin with it.
+
+```sql
+CREATE TABLE pins (
+    message_id  uuid NOT NULL PRIMARY KEY REFERENCES messages (id) ON DELETE CASCADE,
+    channel_id  uuid NOT NULL REFERENCES channels (id) ON DELETE CASCADE,
+    pinned_by   uuid NOT NULL REFERENCES users (id),
+    pinned_at   timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX pins_channel ON pins (channel_id, pinned_at DESC);
+```
+
 ### 3.6 What lives in Redis, not Postgres
 
 Ephemeral by nature; writing it to disk would be churn for data that is wrong
