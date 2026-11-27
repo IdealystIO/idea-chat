@@ -458,3 +458,12 @@ async fn the_snapshot_holds_spaces_conversations_and_people() {
     assert_eq!(s.relations[&bob], Relation::Outgoing);
     assert!(!s.sidebar(space.id).is_empty());
 }
+
+#[tokio::test]
+async fn a_new_user_reads_back_with_no_cosmetics() {
+    let Some(db) = db().await else { return };
+    let ana = account(&db, "ana").await;
+    let u = db.user(ana).await.unwrap();
+    assert_eq!(u.avatar_decoration, None);
+    assert_eq!(u.profile_effect, None);
+}
