@@ -289,6 +289,14 @@ CREATE TABLE moderation_actions (
 CREATE INDEX ON moderation_actions (space_id, target_id, created_at DESC);
 ```
 
+### Profile decorations
+
+Migration `0011_profile_cosmetics.sql` adds two optional fields to a user: the avatar decoration and the profile effect, set with the `set_cosmetics` verb.
+
+```sql
+ALTER TABLE users ADD COLUMN avatar_decoration TEXT, ADD COLUMN profile_effect TEXT;
+```
+
 ### 3.6 What lives in Redis, not Postgres
 
 Ephemeral by nature; writing it to disk would be churn for data that is wrong
