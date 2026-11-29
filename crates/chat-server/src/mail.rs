@@ -127,3 +127,49 @@ impl chat_api::srv::Mailer for Mailer {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The letter must stack in clients that ignore flexbox, so its rendered
+    /// HTML must have no flex layout at all: plain blocks with explicit
+    /// spacing, in reading order.
+    #[test]
+    fn letter_renders_as_stacked_blocks_not_flex() {
+        let from = email::Mailbox::new("noreply@ideachat.example");
+        let email = compose(
+            Mail::Verify {
+                to: "sam@example.com".to_string(),
+                name: "Sam".to_string(),
+                code: "482190".to_string(),
+                link: "https://ideachat.example/verify/482190".to_string(),
+            },
+            from,
+        );
+        let html = email.html.as_deref().expect("compose renders html");
+
+        for forbidden in ["display:flex", "display: flex", "flex-direction", "gap:", "gap: "] {
+            assert!(!html.contains(forbidden), "flex layout leaked into the letter: {forbidden}");
+        }
+
+        for part in ["Idea Chat", "Welcome, Sam", "Enter this code", "482190", "Confirm my email"] {
+            assert!(html.contains(part), "missing {part} in: {html}");
+        }
+
+        // Reading order: label, heading, body, code, button.
+        let at = |needle: &str| html.find(needle).unwrap();
+        let order = [
+            at("Idea Chat"),
+            at("Welcome, Sam"),
+            at("Enter this code"),
+            at("482190"),
+            at("Confirm my email"),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "content out of order in: {html}");
+
+        if std::env::var("LETTER_PREVIEW").is_ok() {
+            std::fs::write("/root/letter-preview.html", html).expect("write preview");
+        }
+    }
+}
