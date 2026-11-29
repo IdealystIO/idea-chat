@@ -146,6 +146,7 @@ touches the database.
 | `set_roles(member, roles)` | `can_set_roles` | `ManageMembers` and `ManageRoles`; target below you; every role handed out below you and within your own powers; this includes clearing a member's roles |
 | `create_role` | `can_author_role` | `ManageRoles`; the role may not carry power you lack (the admin tag only for an admin) |
 | `update_role`, `delete_role` | `can_edit_role` (+ `can_author_role` for the new set) | `ManageRoles`; the role strictly below your top role |
+| `move_role(space, role, position)` | `can_edit_role` + `reaches_role` | `ManageRoles`; the role and the target position strictly below your top role (the owner is exempt). Lower `position` is more senior; two roles may share one, so a swap is two calls |
 | `set_everyone(permissions)` | `can_set_everyone` | `ManageRoles` (or owner); no admin tag; only powers you hold |
 | `set_overwrite(channel, role, allow, deny)` | `can_set_overwrite` | `ManageChannelRoles` (or owner); an ordinary space channel only (not a thread or a conversation); the role strictly below you; `allow` only powers you hold; `deny` may be anything; both zero removes it |
 | `clear_overwrite(channel, role)` | `can_set_overwrite` with an empty allow | same |

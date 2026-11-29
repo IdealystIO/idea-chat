@@ -37,6 +37,7 @@ use chat_model::perms::{
     can_transfer,
     covers,
     effective,
+    reaches_role,
 };
 use std::collections::BTreeMap;
 
@@ -179,6 +180,40 @@ fn updating_a_role_needs_reach_and_the_new_powers_held() {
     assert!(
         !can_author_role(&s, id(2), MOD | Permission::ManageSpaceSettings.bit()),
         "re-powering smuggles nothing the boss lacks"
+    );
+}
+
+// -------------------------------------------------------------- move_role
+
+#[test]
+fn moving_a_role_needs_the_bit_and_a_target_below_the_movers_rank() {
+    const MOD: u64 = Permission::ManageRoles.bit();
+    // Roles at 0, 1 and 3; member 2 manages roles at their own rank 1;
+    // member 4 is a plain member, no roles and no bit.
+    let s = space(
+        &[(7u128, MOD, 1i32), (8u128, MOD, 3i32), (9u128, MOD, 0i32)],
+        &[(2u128, vec![7u128]), (4u128, vec![])],
+        EVERYONE,
+    );
+    assert!(
+        can_edit_role(&s, id(1), id(7)) && reaches_role(&s, id(1), 0),
+        "the owner moves any role anywhere, including to the top of the ladder"
+    );
+    assert!(
+        can_edit_role(&s, id(2), id(8)) && reaches_role(&s, id(2), 2),
+        "a role manager at rank 1 moves a role at 3 to 2"
+    );
+    assert!(
+        !reaches_role(&s, id(2), 1) && !reaches_role(&s, id(2), 0),
+        "the same member cannot move a role to their own rank or above it"
+    );
+    assert!(
+        !can_edit_role(&s, id(2), id(7)) && !can_edit_role(&s, id(2), id(9)),
+        "and cannot move a role at or above their own, only below it"
+    );
+    assert!(
+        !can_edit_role(&s, id(4), id(8)),
+        "a plain member without the ManageRoles bit moves nobody's role"
     );
 }
 
