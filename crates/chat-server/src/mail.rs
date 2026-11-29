@@ -4,14 +4,104 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::rc::Rc;
 
 use chat_api::srv::Mail;
-use idea_ui_mail::{Button, Divider, EmailBody, EmailContainer, Heading, Section, Text};
-use runtime_core::{component, ui, Element};
+use idea_ui_mail::{Divider, Heading, Text};
+use runtime_core::{
+    component, external_link, text, ui, Color, Element, FontWeight, IntoElement, Length,
+    Reactive, StyleApplication, StyleRules, StyleSheet, TextAlign, Tokenized,
+};
 
 /// The accent from the app's theme, so the button matches the app.
 const ACCENT: &str = "#4A78D6";
 const MUTED: &str = "#6B6B66";
+
+/// Vertical space between letter rows, in px.
+const ROW: f32 = 18.0;
+
+/// Mail clients that ignore flexbox put a flex container's children side by
+/// side, so the letter is built only from plain blocks: each row stacks on its
+/// own and carries its own bottom margin.
+fn styled(rules: StyleRules) -> StyleApplication {
+    StyleApplication::new(Rc::new(StyleSheet::r#static(rules)))
+}
+
+fn px(v: f32) -> Tokenized<Length> {
+    Tokenized::Literal(Length::Px(v))
+}
+
+fn css_color(s: &str) -> Tokenized<Color> {
+    Tokenized::Literal(Color(s.to_string()))
+}
+
+fn pad_all(rules: &mut StyleRules, v: f32) {
+    rules.padding_top = Some(px(v));
+    rules.padding_bottom = Some(px(v));
+    rules.padding_left = Some(px(v));
+    rules.padding_right = Some(px(v));
+}
+
+fn radius_all(rules: &mut StyleRules, v: f32) {
+    rules.border_top_left_radius = Some(px(v));
+    rules.border_top_right_radius = Some(px(v));
+    rules.border_bottom_left_radius = Some(px(v));
+    rules.border_bottom_right_radius = Some(px(v));
+}
+
+/// A letter row: a block with a bottom margin (and optional centred content).
+fn row(center: bool) -> StyleApplication {
+    let rules = StyleRules {
+        margin_bottom: Some(px(ROW)),
+        text_align: Some(if center { TextAlign::Center } else { TextAlign::Left }),
+        ..Default::default()
+    };
+    styled(rules)
+}
+
+/// The centred 520px card as a plain block: max-width plus auto margins,
+/// which every client honours.
+fn card() -> StyleApplication {
+    let mut rules = StyleRules {
+        background: Some(css_color("#FFFFFF")),
+        width: Some(Tokenized::Literal(Length::Percent(100.0))),
+        max_width: Some(px(520.0)),
+        margin_left: Some(Tokenized::Literal(Length::Auto)),
+        margin_right: Some(Tokenized::Literal(Length::Auto)),
+        ..Default::default()
+    };
+    pad_all(&mut rules, 36.0);
+    radius_all(&mut rules, 16.0);
+    styled(rules)
+}
+
+/// The call-to-action as a padded, rounded anchor inside a centred block row.
+#[component]
+fn BlockButton(label: String, href: String) -> Element {
+    let label = label.get();
+    let href = href.get();
+    let label_rules = StyleRules {
+        color: Some(css_color("#FFFFFF")),
+        font_weight: Some(FontWeight::SemiBold),
+        font_size: Some(px(16.0)),
+        ..Default::default()
+    };
+    let mut box_rules = StyleRules {
+        background: Some(css_color(ACCENT)),
+        ..Default::default()
+    };
+    box_rules.padding_top = Some(px(12.0));
+    box_rules.padding_bottom = Some(px(12.0));
+    box_rules.padding_left = Some(px(20.0));
+    box_rules.padding_right = Some(px(20.0));
+    radius_all(&mut box_rules, 8.0);
+    external_link(
+        href,
+        vec![text(Reactive::Static(label)).with_style(styled(label_rules)).into_element()],
+    )
+    .with_style(styled(box_rules))
+    .into_element()
+}
 
 /// How mail leaves the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,21 +135,23 @@ fn Letter(
     let href = href.get();
     let footer = footer.get();
     ui! {
-        EmailBody(background = "#F7F7F5".to_string()) {
-            EmailContainer(width = 520.0, radius = 16.0, background = "#FFFFFF".to_string()) {
-                Section(padding = 36.0, gap = 18.0) {
-                    Text(content = "Idea Chat".to_string(), size = 14.0, color = ACCENT.to_string())
-                    Heading(content = heading, size = 22.0)
-                    Text(content = body, size = 15.0)
-                    if let Some(code) = code.clone() {
-                        Heading(content = code, size = 32.0, center = true)
-                    }
-                    if let Some(label) = action.clone() {
-                        Button(label = label, href = href.clone(), background = ACCENT.to_string(), color = "#FFFFFF".to_string(), radius = 8.0)
-                    }
-                    Divider()
-                    Text(content = footer, size = 13.0, color = MUTED.to_string())
+        view(style = {
+            let mut rules = StyleRules { background: Some(css_color("#F7F7F5")), ..Default::default() };
+            pad_all(&mut rules, 24.0);
+            styled(rules)
+        }) {
+            view(style = card()) {
+                view(style = row(false)) { Text(content = "Idea Chat".to_string(), size = 14.0, color = ACCENT.to_string()) }
+                view(style = row(false)) { Heading(content = heading, size = 22.0) }
+                view(style = row(false)) { Text(content = body, size = 15.0) }
+                if let Some(code) = code.clone() {
+                    view(style = row(true)) { Heading(content = code, size = 32.0, center = true) }
                 }
+                if let Some(label) = action.clone() {
+                    view(style = row(true)) { BlockButton(label = label, href = href.clone()) }
+                }
+                view(style = row(false)) { Divider() }
+                Text(content = footer, size = 13.0, color = MUTED.to_string())
             }
         }
     }
