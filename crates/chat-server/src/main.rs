@@ -13,6 +13,7 @@
 //! services on localhost and prints emails instead of sending them.
 
 mod mail;
+mod smtp;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
