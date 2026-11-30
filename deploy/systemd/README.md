@@ -14,6 +14,10 @@ settings to it if they are missing.
 The call relay (`call-relay`) runs inside `hearth` on UDP 8798, which is open in
 the security group. Browsers dial it directly over WebTransport — it cannot be
 reverse-proxied — at `https://<host>:8798/`, with a grant from `voice_ticket`.
+With `CALL_RELAY_BIND` unset it listens on `[::]:8798`, dual-stack, because a
+browser resolves `localhost` to `::1` first and does not fall back to IPv4 for
+WebTransport; `0.0.0.0:8798` is tried only when that bind fails. A set
+`CALL_RELAY_BIND` is used exactly as given.
 
 It needs a certificate browsers trust without pinning, and the box already has
 one: Caddy's, for the same name. `hearth-relay-cert.service` copies it to
