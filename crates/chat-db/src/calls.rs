@@ -204,7 +204,7 @@ impl Db {
         // think they start (and key) the call.
         sqlx::query("SELECT id FROM channels WHERE id = $1 FOR UPDATE").bind(channel).execute(&mut *tx).await?;
         let live: Option<Id> =
-            sqlx::query_scalar("SELECT id FROM call_rooms WHERE channel_id = $1 AND ended_at IS NULL")
+            sqlx::query_scalar("SELECT id FROM call_rooms WHERE channel_id = $1 AND ended_at IS NULL FOR UPDATE")
                 .bind(channel)
                 .fetch_optional(&mut *tx)
                 .await?;
@@ -262,6 +262,14 @@ impl Db {
     /// the instance (and any ring).
     pub async fn leave_call(&self, user: Id) -> Result<Option<LeftCall>> {
         let mut tx = self.pool.begin().await?;
+        let room: Option<Id> = sqlx::query_scalar("SELECT room_id FROM voice_states WHERE user_id = $1")
+            .bind(user)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(room) = room else { return Ok(None) };
+        // Serialise leaves per room: the last one out can only be known after
+        // every other leaver of this room has committed.
+        sqlx::query("SELECT id FROM call_rooms WHERE id = $1 FOR UPDATE").bind(room).execute(&mut *tx).await?;
         let gone: Option<(Id, Id)> =
             sqlx::query_as("DELETE FROM voice_states WHERE user_id = $1 RETURNING channel_id, room_id")
                 .bind(user)

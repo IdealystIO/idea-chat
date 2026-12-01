@@ -389,6 +389,43 @@ async fn the_first_into_a_call_keys_it_and_the_last_out_ends_it() {
     assert_ne!(again.room, a.room, "a new instance has a new room, and so a new key");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_people_leaving_at_once_end_the_call() {
+    let Some(db) = db().await else { return };
+    let ana = account(&db, "ana").await;
+    let bob = account(&db, "bob").await;
+    let (space, channels) = db.create_space(&NewSpace { name: "Club".into(), owner: ana }).await.unwrap();
+    let invite = db.create_invite(space.id, ana, None, None).await.unwrap();
+    db.redeem_invite(&invite.code, bob).await.unwrap();
+    let voice = channels.iter().find(|c| c.kind == ChannelKind::Voice).unwrap().id;
+    let da = db.register_device(ana, "laptop", "AAAA").await.unwrap();
+    let dbb = db.register_device(bob, "phone", "BBBB").await.unwrap();
+
+    let mut failed = 0;
+    for round in 0..25 {
+        let ca = chat_db::new_id();
+        let cb = chat_db::new_id();
+        db.open_connection(ca, ana, None, "t").await.unwrap();
+        db.open_connection(cb, bob, None, "t").await.unwrap();
+        db.join_call(ana, voice, ca, da.id).await.unwrap();
+        db.join_call(bob, voice, cb, dbb.id).await.unwrap();
+        let (la, lb) = tokio::join!(db.leave_call(ana), db.leave_call(bob));
+        let la = la.unwrap();
+        let lb = lb.unwrap();
+        let ended = [la, lb].iter().filter(|l| l.as_ref().map(|x| x.ended).unwrap_or(false)).count();
+        let live: Option<Id> = sqlx::query_scalar("SELECT id FROM call_rooms WHERE channel_id = $1 AND ended_at IS NULL")
+            .bind(voice)
+            .fetch_optional(db.pool())
+            .await
+            .unwrap();
+        if ended != 1 || live.is_some() {
+            failed += 1;
+            println!("round {round}: ended_by={ended}, live room left: {}", live.is_some());
+        }
+    }
+    assert_eq!(failed, 0, "simultaneous leaves failed to end the call in {failed} of 25 rounds");
+}
+
 #[tokio::test]
 async fn the_roles_migration_backfills_the_old_ranks() {
     let Ok(base) = std::env::var("CHAT_TEST_DATABASE_URL") else {
