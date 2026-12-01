@@ -50,7 +50,7 @@ at position 0, and `Moderator` (`perms::DEFAULT_MODERATOR`: delete others'
 messages, manage, ban and time out members, mention everyone, manage pins) at
 position 1. A role made after them still lands below both. The role the migration
 backfills for old admins sits at position 0. Roles carry a display colour a client
-such as RWND can paint the role with: the seeded `Admin` and the backfilled `Admin`
+can paint the role with: the seeded `Admin` and the backfilled `Admin`
 are `0xE74C3C` (red), the seeded `Moderator` is `0x2ECC71` (green). A colour is not
 a power, so it gates on nothing beyond `ManageRoles`.
 
