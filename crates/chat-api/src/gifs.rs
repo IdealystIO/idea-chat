@@ -18,7 +18,7 @@
 //! bigger one to send; the media URL carries its pixel size in the
 //! fragment (`…/giphy.gif#480x270`). An empty `query` means Giphy's
 //! trending GIFs. Results are filtered to Giphy's media hosts
-//! ([`media_host_ok`], the same allow-list RWND accepts in a message body),
+//! ([`media_host_ok`], the same allow-list clients accept in a message body),
 //! so a search's URLs are safe to put in a message: a GIF is sent as an
 //! ordinary message whose body is the media URL — no new message type —
 //! and rendering is the client's job.
@@ -74,7 +74,7 @@ pub fn query_ok(query: String) -> bool {
     query.trim().chars().count() <= QUERY_MAX_CHARS
 }
 
-/// Whether a URL is on Giphy's media hosts — the same allow-list RWND accepts
+/// Whether a URL is on Giphy's media hosts — the same allow-list clients accept
 /// in a message body, so a search's URLs are safe to put in a message.
 pub fn media_host_ok(url: String) -> bool {
     gif_body(url).is_some()
