@@ -1,6 +1,6 @@
 # GIF search: a server-side proxy for Giphy
 
-The model as it stands in the final code on the `roles-docs` branch. Every
+The model as it stands in the code. Every
 fact is re-derived from that code; file and function names come with each
 claim.
 
