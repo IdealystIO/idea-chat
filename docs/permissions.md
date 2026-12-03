@@ -8,8 +8,10 @@ from, at commit `ca96ac0`.
 
 ## The shape of it
 
-- A space has **named roles**, each a record `{ id, name, permissions, position }`
-  (`chat-model/src/domain.rs::Role`). `permissions` is a `u64` bitset.
+- A space has **named roles**, each a record `{ id, name, permissions, position, colour }`
+  (`chat-model/src/domain.rs::Role`). `permissions` is a `u64` bitset; `colour` is an
+  optional display colour (`0xRRGGBB`, `None` draws the plain role colour; a value
+  above `0xFFFFFF` is refused by `perms::valid_colour`).
 - A member holds **any number of roles**; what they may do is the union of the
   roles' sets, on top of the space's **everyone baseline**.
 - The **owner** is not a role. Ownership is a fact on the space; the owner holds
@@ -42,8 +44,15 @@ the owner, and otherwise only when the target is strictly junior to the actor
   edits or deletes a role at or above their own top role.
 
 A new role is created at the bottom of the ladder (`max(position) + 1`), so rank
-never blocks making one. The role the migration backfills for old admins sits at
-position 0.
+never blocks making one. A new space seeds two roles itself, in its own creation
+transaction: `Admin` (the `IsAdmin` tag alone, which expands to every permission)
+at position 0, and `Moderator` (`perms::DEFAULT_MODERATOR`: delete others'
+messages, manage, ban and time out members, mention everyone, manage pins) at
+position 1. A role made after them still lands below both. The role the migration
+backfills for old admins sits at position 0. Roles carry a display colour a client
+can paint the role with: the seeded `Admin` and the backfilled `Admin`
+are `0xE74C3C` (red), the seeded `Moderator` is `0x2ECC71` (green). A colour is not
+a power, so it gates on nothing beyond `ManageRoles`.
 
 ## The everyone baseline
 
@@ -144,8 +153,8 @@ touches the database.
 | `ban_member`, `unban_member` | `can_ban`; unban is the bit alone (the person is no longer a member, so rank cannot be compared) | `BanMembers`; for a ban, target strictly below you |
 | `timeout_member(minutes)` | `can_timeout`; `None` clears | `TimeoutMembers`, target strictly below you |
 | `set_roles(member, roles)` | `can_set_roles` | `ManageMembers` and `ManageRoles`; target below you; every role handed out below you and within your own powers; this includes clearing a member's roles |
-| `create_role` | `can_author_role` | `ManageRoles`; the role may not carry power you lack (the admin tag only for an admin) |
-| `update_role`, `delete_role` | `can_edit_role` (+ `can_author_role` for the new set) | `ManageRoles`; the role strictly below your top role |
+| `create_role(name, permissions, colour)` | `can_author_role` | `ManageRoles`; the role may not carry power you lack (the admin tag only for an admin); `colour` (`Option<u32>`, 0xRRGGBB) is stored as sent, no extra permission, an invalid value is refused |
+| `update_role(name, permissions, colour)`, `delete_role` | `can_edit_role` (+ `can_author_role` for the new set) | `ManageRoles`; the role strictly below your top role; `update_role` sets `colour` to exactly what is sent (like `name`) |
 | `set_everyone(permissions)` | `can_set_everyone` | `ManageRoles` (or owner); no admin tag; only powers you hold |
 | `set_overwrite(channel, role, allow, deny)` | `can_set_overwrite` | `ManageChannelRoles` (or owner); an ordinary space channel only (not a thread or a conversation); the role strictly below you; `allow` only powers you hold; `deny` may be anything; both zero removes it |
 | `clear_overwrite(channel, role)` | `can_set_overwrite` with an empty allow | same |
@@ -167,10 +176,17 @@ Deleting a role removes it from every holder and deletes its channel overwrites 
 - `0004_bans.sql` adds `space_bans` and `space_members.timeout_ends`.
 - `0005_channel_overwrites.sql` adds `channel_overwrites` (foreign keys to the channel and to
   the role, both cascading).
+- `0006_role_colour.sql` adds `space_roles.colour` (nullable `bigint`, 0xRRGGBB) and paints
+  the `Admin`/`Moderator` roles red/green (the 0002 backfill's `Admin` and the seeded pair,
+  matched by name). The role queries read and write the column.
 
-A new space is created with the default baseline, the owner as its only member, and **no roles**:
-roles are made through `create_role`. The `chat` client has no screen for that yet, so out of the
-box an owner in that client cannot hand out admin or moderator powers.
+A new space is created with the default baseline, the owner as its only member,
+and **the two seeded roles** (`Admin` at 0, `Moderator` at 1, in
+`chat-db::create_space`): nobody holds either, and the owner hands them out with
+`set_roles`. They are ordinary roles afterwards, editable, deletable, renamable.
+The `chat` client still has no screen for creating or editing roles, so out of
+the box an owner in that client cannot make a *new* role, but the seeded pair
+gives them something to hand out.
 
 ## Client
 
@@ -190,9 +206,9 @@ the baseline or overwrites, or to ban or time out**.
   still report green, unless `CHAT_TEST_DATABASE_URL` is set** to a server URL (each test makes
   its own database). `tools/check-all.sh` sets it.
 - `tools/chat-roles-flows.js`: drives the real server functions over HTTP (79 assertions): the
-  default baseline, a manager and what its powers reach, rank and peers, ban and timeout, the
-  baseline, overwrites, and an announcements channel only one role can post in. It found a bug
-  the other tests missed (timeouts could never be set).
+  default baseline, the seeded Admin and Moderator and what their powers reach, rank and peers,
+  ban and timeout, the baseline, overwrites, and an announcements channel only one role can post
+  in. It found a bug the other tests missed (timeouts could never be set).
 - `RUSTFLAGS=--cfg=web_sys_unstable_apis cargo check --target wasm32-unknown-unknown -p chat`
   checks the client. A native `cargo check --workspace` still fails in `chat`: the workspace
   turns on `chat-api`'s `server` feature, and the client cannot compile against the server's
@@ -203,7 +219,8 @@ the baseline or overwrites, or to ban or time out**.
 - Pins, force-mute and move-member have nothing to gate (above).
 - There is no overwrite for the everyone baseline itself, only per role: "only Moderators post
   in #announcements" works in a space whose baseline lacks `SendMessage`, not in an ordinary one.
-- No client screens for roles, the baseline, overwrites, ban or timeout, and no default roles.
+- No client screens for roles, the baseline, overwrites, ban or timeout; the
+  seeded Admin and Moderator cover delegating without them.
 - `perms::manages_channel` has no call site outside the module.
 
 ## Encryption

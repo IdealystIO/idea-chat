@@ -57,6 +57,8 @@ fn space(roles: &[(u128, u64, i32)], members: &[(u128, Vec<u128>)], everyone: u6
                         name: "r".into(),
                         permissions: *p,
                         position: *pos,
+                        colour: None,
+                        mentionable: false,
                     },
                 )
             })

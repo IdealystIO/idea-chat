@@ -11,6 +11,7 @@ use chat_model::perms::{
     channel_access,
     ADMIN,
     DEFAULT_EVERYONE,
+    DEFAULT_MODERATOR,
     EVERYONE,
     Permission,
     at_channel,
@@ -87,7 +88,8 @@ fn space(roles: &[(u128, u64, i32)], members: &[(u128, Vec<u128>)], everyone: u6
                         name: "r".into(),
                         permissions: *p,
                         position: *pos,
-                    },
+                        colour: None,
+                        mentionable: false},
                 )
             })
             .collect::<BTreeMap<_, _>>(),
@@ -676,6 +678,38 @@ fn the_owner_and_an_admin_ignore_the_overwrites() {
         "and the owner's"
     );
 }
+// -------------------------------------------------------------- role colour
+
+#[test]
+fn a_colour_is_valid_up_to_six_hex_digits_and_refused_above() {
+    use chat_model::perms::valid_colour;
+    assert!(valid_colour(None), "no colour stands");
+    assert!(valid_colour(Some(0xFFFFFF)), "the top of 0xRRGGBB is accepted");
+    assert!(!valid_colour(Some(0x1_000000)), "one above is refused");
+}
+
+#[test]
+fn the_colour_needs_no_permission_beyond_the_role_verb_gates() {
+    // The colour is not a power: authoring and editing gate on the same role
+    // rules whatever the colour. A plain member still cannot author even a
+    // coloured role, and the boss still cannot author a power they lack.
+    const MOD: u64 = Permission::ManageRoles.bit();
+    let s = space(
+        &[(7u128, MOD, 0i32)],
+        &[(2u128, vec![7u128]), (4u128, vec![])],
+        EVERYONE,
+    );
+    assert!(can_author_role(&s, id(2), MOD), "the boss authors a plain-bit role");
+    assert!(
+        !can_author_role(&s, id(4), MOD),
+        "a plain member authors nothing, coloured or not"
+    );
+    assert!(
+        !can_author_role(&s, id(2), MOD | Permission::ManageMembers.bit()),
+        "a colour smuggles no power: the gate is still the held powers"
+    );
+}
+
 // -------------------------------------------------------------- the strict ladder
 
 #[test]
@@ -810,4 +844,42 @@ fn an_allow_can_open_posting_to_one_role_in_a_read_only_space() {
     let announce = over(channel(), id(7), Permission::SendMessage.bit(), 0);
     assert_eq!(channel_access(id(2), &announce, Some(&s)), Access::Full, "the role posts there");
     assert_eq!(channel_access(id(3), &announce, Some(&s)), Access::ReadOnly, "the rest only read");
+}
+
+// -------------------------------------------------------------- the seeded roles
+
+#[test]
+fn the_seeded_moderator_bans_below_and_creates_and_edits_nothing() {
+    // The two roles a new space seeds: Admin at the top (the tag alone),
+    // Moderator below it. A member the owner hands Moderator to acts at
+    // position 1.
+    let s = space(
+        &[(7u128, ADMIN, 0i32), (8u128, DEFAULT_MODERATOR, 1i32)],
+        &[(2u128, vec![8u128]), (3u128, vec![7u128]), (4u128, vec![])],
+        DEFAULT_EVERYONE,
+    );
+    assert!(
+        can_set_roles(&s, id(1), id(2), &[id(8)]),
+        "the owner hands the seeded Moderator out"
+    );
+    assert!(
+        can_ban(&s, id(2), id(4)),
+        "the Moderator bans a plain member below their rank"
+    );
+    assert!(
+        !can_ban(&s, id(2), id(3)),
+        "but not the Admin-holding member senior to them"
+    );
+    assert!(
+        !can_author_role(&s, id(2), Permission::AddReaction.bit()),
+        "Moderator carries no ManageRoles, so it creates no role"
+    );
+    assert!(
+        !can_edit_role(&s, id(2), id(8)),
+        "and edits no role, not even the one it holds"
+    );
+    assert!(
+        !can_edit_role(&s, id(2), id(7)),
+        "the seeded Admin sits above them, so it is not theirs to rewrite"
+    );
 }
