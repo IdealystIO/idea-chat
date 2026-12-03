@@ -22,7 +22,8 @@
 use std::time::Duration;
 
 use call_auth::{Action, Grant, Revocation, Send};
-use sigil::{GroupId, Kind, Policy, Role, ServiceId, Services};
+use sigil::policy::Roles;
+use sigil::{GroupId, Kind, Policy, ServiceId, Services};
 
 pub use call_relay::{now_ms, Config, Handle};
 
@@ -43,9 +44,10 @@ pub fn peer(device: &[u8]) -> String {
     hex(device)
 }
 
-/// What a role may send on a lossy service, under the group's policy.
-pub fn send_for(policy: &Policy, service: ServiceId, role: Role) -> Send {
-    if policy.service(service).may_send.contains(role) {
+/// What someone holding `roles` may send on a lossy service, under the
+/// group's policy.
+pub fn send_for(policy: &Policy, service: ServiceId, roles: Roles) -> Send {
+    if roles.intersects(policy.service(service).may_send) {
         Send::ALL
     } else {
         Send::NONE
@@ -81,15 +83,15 @@ impl Issuer {
         Issuer { secret: secret.to_vec() }
     }
 
-    /// A grant for `device`, whose person holds `role` (none if not a
+    /// A grant for `device`, whose person holds `roles` (none if not a
     /// member), to join the room.
-    pub fn grant(&self, at: Room<'_>, device: &[u8], role: Option<Role>, now_ms: u64) -> Result<String, Refused> {
+    pub fn grant(&self, at: Room<'_>, device: &[u8], roles: Option<Roles>, now_ms: u64) -> Result<String, Refused> {
         let lossy = at.services.get(at.service).is_ok_and(|s| s.kind == Kind::Lossy);
         if !lossy {
             return Err(Refused::NotLossy);
         }
-        let role = role.ok_or(Refused::NotAMember)?;
-        let send = send_for(at.policy, at.service, role);
+        let roles = roles.ok_or(Refused::NotAMember)?;
+        let send = send_for(at.policy, at.service, roles);
         Ok(Grant::mint(&self.secret, &room(at.group, at.service), &peer(device), send, now_ms, GRANT_TTL.as_millis() as u64))
     }
 
@@ -101,10 +103,10 @@ impl Issuer {
     }
 
     /// Revocations that cap what `device` may send after a policy change.
-    pub fn limit(&self, group: &GroupId, policy: &Policy, services: &Services, device: &[u8], role: Role, now_ms: u64) -> Vec<String> {
+    pub fn limit(&self, group: &GroupId, policy: &Policy, services: &Services, device: &[u8], roles: Roles, now_ms: u64) -> Vec<String> {
         lossy(services)
             .map(|id| {
-                let send = send_for(policy, id, role);
+                let send = send_for(policy, id, roles);
                 Revocation::mint(&self.secret, Some(&room(group, id)), &peer(device), Action::Limit(send), now_ms)
             })
             .collect()
@@ -131,7 +133,7 @@ pub fn spawn(listener: datagram::Listener, secret: &[u8]) -> Handle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sigil::policy::{Roles, ServicePolicy};
+    use sigil::policy::{ServicePolicy, OWNER};
     use sigil::Service;
 
     fn setup() -> (Services, Policy) {
@@ -141,7 +143,7 @@ mod tests {
             .with(2, Service::new("notes", Kind::Stateful, 1).unwrap())
             .unwrap();
         let mut p = Policy::new("alice");
-        p.services.insert(1, ServicePolicy { may_send: Roles::at_least(Role::Admin), ..Default::default() });
+        p.services.insert(1, ServicePolicy { may_send: Roles::of(&[OWNER]), ..Default::default() });
         (s, p)
     }
 
@@ -151,11 +153,11 @@ mod tests {
         let i = Issuer::new(b"sixteen bytes at least");
         let g = [9; 16];
         let at = Room { group: &g, services: &s, policy: &p, service: 1 };
-        let token = i.grant(at, &[1, 2], Some(Role::Member), 1_000).unwrap();
+        let token = i.grant(at, &[1, 2], Some(Roles::EVERYONE), 1_000).unwrap();
         let grant = Grant::verify(b"sixteen bytes at least", &token).unwrap();
         assert_eq!((grant.room.as_str(), grant.user.as_str()), (room(&g, 1).as_str(), "0102"));
         assert_eq!(grant.send, Send::NONE, "members listen only under this policy");
-        let admin = Grant::verify(b"sixteen bytes at least", &i.grant(at, &[1, 2], Some(Role::Owner), 1_000).unwrap()).unwrap();
+        let admin = Grant::verify(b"sixteen bytes at least", &i.grant(at, &[1, 2], Some(Roles::of(&[OWNER]).with(sigil::Role::EVERYONE)), 1_000).unwrap()).unwrap();
         assert_eq!(admin.send, Send::ALL);
     }
 
@@ -165,7 +167,7 @@ mod tests {
         let i = Issuer::new(b"sixteen bytes at least");
         let g = [0; 16];
         assert_eq!(i.grant(Room { group: &g, services: &s, policy: &p, service: 1 }, &[1], None, 0), Err(Refused::NotAMember));
-        assert_eq!(i.grant(Room { group: &g, services: &s, policy: &p, service: 2 }, &[1], Some(Role::Owner), 0), Err(Refused::NotLossy));
+        assert_eq!(i.grant(Room { group: &g, services: &s, policy: &p, service: 2 }, &[1], Some(Roles::of(&[OWNER]).with(sigil::Role::EVERYONE)), 0), Err(Refused::NotLossy));
         assert_eq!(i.remove(&[0; 16], &s, &[1], 0).len(), 1, "one revocation per lossy service");
     }
 }

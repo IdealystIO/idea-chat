@@ -32,6 +32,7 @@ use crate::keys::{self, Exporter, StateKey};
 use crate::policy::{Change, History, Policy, Proposal as Change1};
 use crate::record::{self, Header, RecordKind};
 use crate::service::{Kind, ServiceId, Services};
+use crate::wire::{Reader, Writer};
 use crate::{Error, GroupId, Result, UserId};
 
 pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
@@ -120,6 +121,47 @@ impl Device {
         })
     }
 
+    /// Everything the device holds, to store and [`restore`](Device::restore)
+    /// later: its signature key, its credential, and its MLS state for every
+    /// group. It is secret: keep it where the platform keeps secrets.
+    pub fn save(&self) -> Result<Vec<u8>> {
+        let mut w = Writer::default();
+        w.u8(SAVE_VERSION).str(&self.user);
+        // The key pair itself is in the MLS state below; this finds it again.
+        w.u16(self.signer.signature_scheme() as u16).bytes(self.signer.public());
+        w.bytes(&self.credential.credential.tls_serialize_detached().map_err(mls)?);
+        let values = self.provider.storage().values.read().map_err(|_| Error::Mls("device storage poisoned".into()))?;
+        w.u32(values.len() as u32);
+        for (k, v) in values.iter() {
+            w.bytes(k).bytes(v);
+        }
+        Ok(w.finish())
+    }
+
+    /// A device as [`save`](Device::save) left it.
+    pub fn restore(bytes: &[u8]) -> Result<Device> {
+        let mut r = Reader::new(bytes, "saved device");
+        if r.u8()? != SAVE_VERSION {
+            return Err(Error::Malformed("saved device version"));
+        }
+        let user = r.str()?;
+        let scheme = SignatureScheme::try_from(r.u16()?).map_err(|_| Error::Malformed("signature scheme"))?;
+        let public = r.bytes()?.to_vec();
+        let credential = Credential::tls_deserialize_exact(r.bytes()?).map_err(mls)?;
+        let provider = OpenMlsRustCrypto::default();
+        {
+            let mut values = provider.storage().values.write().map_err(|_| Error::Mls("device storage poisoned".into()))?;
+            for _ in 0..r.u32()? {
+                let k = r.bytes()?.to_vec();
+                values.insert(k, r.bytes()?.to_vec());
+            }
+        }
+        r.done()?;
+        let signer = SignatureKeyPair::read(provider.storage(), &public, scheme).ok_or(Error::Malformed("saved device without its signature key"))?;
+        let credential = CredentialWithKey { credential, signature_key: public.into() };
+        Ok(Device { provider, signer, credential, user })
+    }
+
     /// The device's signer, for [`action::Action::sign`](crate::action::Action::sign).
     pub fn signer(&self) -> &SignatureKeyPair {
         &self.signer
@@ -153,6 +195,9 @@ pub enum Incoming {
     Removed,
     /// A reliable realtime message.
     Message { service: ServiceId, sender: UserId, bytes: Vec<u8> },
+    /// A member asked to leave. The proposal is held until someone commits
+    /// it ([`Group::commit_pending`]).
+    Leaving(UserId),
 }
 
 /// An opened record.
@@ -189,6 +234,9 @@ pub struct Group {
     /// Whether the pending commit (ours, not yet confirmed) adds anyone.
     pending_adds: bool,
 }
+
+/// The format of [`Device::save`] and [`Group::save`].
+const SAVE_VERSION: u8 = 1;
 
 struct Epoch<'a>(&'a MlsGroup, &'a OpenMlsRustCrypto);
 
@@ -307,6 +355,68 @@ impl Group {
 
     pub fn policy(&self) -> &Policy {
         &self.policy
+    }
+
+    /// What Sigil keeps for this group beside the device's MLS state, to
+    /// store and [`restore`](Group::restore) later: the state keys this
+    /// device can read with, who held each leaf in each epoch, and its
+    /// sequence numbers. Save the device with it: the MLS half lives there.
+    pub fn save(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u8(SAVE_VERSION).fixed(&self.id).u8(self.pending_adds as u8);
+        w.u32(self.keys.len() as u32);
+        for ((service, epoch), key) in &self.keys {
+            w.u16(*service).u64(*epoch).fixed(key.as_bytes());
+        }
+        w.u32(self.rosters.len() as u32);
+        for (epoch, roster) in &self.rosters {
+            w.u64(*epoch).u32(roster.len() as u32);
+            for (leaf, h) in roster {
+                w.u32(*leaf).str(&h.user).bytes(&h.signature_key).bytes(&h.credential);
+            }
+        }
+        w.u32(self.seqs.len() as u32);
+        for (service, seq) in &self.seqs {
+            w.u16(*service).u64(*seq);
+        }
+        w.finish()
+    }
+
+    /// A group as [`save`](Group::save) left it, on the device that saved
+    /// it (restored first, with [`Device::restore`]).
+    pub fn restore(device: &Device, bytes: &[u8]) -> Result<Group> {
+        let mut r = Reader::new(bytes, "saved group");
+        if r.u8()? != SAVE_VERSION {
+            return Err(Error::Malformed("saved group version"));
+        }
+        let id: GroupId = r.array()?;
+        let pending_adds = r.u8()? != 0;
+        let mut keys = HashMap::new();
+        for _ in 0..r.u32()? {
+            let (service, epoch) = (r.u16()?, r.u64()?);
+            keys.insert((service, epoch), StateKey::from_bytes(r.array()?));
+        }
+        let mut rosters = BTreeMap::new();
+        for _ in 0..r.u32()? {
+            let epoch = r.u64()?;
+            let mut roster = Roster::new();
+            for _ in 0..r.u32()? {
+                let leaf = r.u32()?;
+                roster.insert(leaf, Holder { user: r.str()?, signature_key: r.bytes()?.to_vec(), credential: r.bytes()?.to_vec() });
+            }
+            rosters.insert(epoch, roster);
+        }
+        let mut seqs = HashMap::new();
+        for _ in 0..r.u32()? {
+            let service = r.u16()?;
+            seqs.insert(service, r.u64()?);
+        }
+        r.done()?;
+        let mls = MlsGroup::load(device.provider.storage(), &openmls::group::GroupId::from_slice(&id))
+            .map_err(mls)?
+            .ok_or(Error::Malformed("the device holds no MLS state for this group"))?;
+        let (services, policy) = read_extensions(mls.extensions())?;
+        Ok(Group { mls, id, services, policy, keys, rosters, seqs, pending_adds })
     }
 
     /// The people in the group now, with each one's leaves.
@@ -473,7 +583,7 @@ impl Group {
                 if self.services.get(service)?.kind != Kind::Reliable {
                     return Err(Error::NotAllowed(format!("service {service} is not reliable realtime")));
                 }
-                if !self.policy.service(service).may_send.contains(self.policy.role_of(&author)) {
+                if !self.policy.may(&author, self.policy.service(service).may_send) {
                     return Err(Error::NotAllowed(format!("{author} may not send on {service}")));
                 }
                 Ok(Incoming::Message { service, sender: author, bytes: app.into_bytes() })
@@ -489,8 +599,38 @@ impl Group {
                 self.entered_epoch(device, creds)?;
                 Ok(Incoming::Epoch(self.epoch()))
             }
-            _ => Err(Error::NotAllowed("only commits and application messages are accepted".into())),
+            ProcessedMessageContent::ProposalMessage(queued) => {
+                let leaving = matches!(queued.proposal(), Proposal::Remove(rm) if rm.removed().u32() == sender);
+                if !leaving {
+                    return Err(Error::NotAllowed("the only proposal a member may send alone is to leave".into()));
+                }
+                self.mls.store_pending_proposal(device.provider.storage(), *queued).map_err(mls)?;
+                Ok(Incoming::Leaving(author))
+            }
+            _ => Err(Error::NotAllowed("only commits, proposals to leave and application messages are accepted".into())),
         }
+    }
+
+    /// Ask to leave the group. Send the proposal to the server; any member
+    /// then commits it, and this device learns it is out when it processes
+    /// that commit.
+    pub fn leave(&mut self, device: &Device) -> Result<Vec<u8>> {
+        self.mls.leave_group(&device.provider, &device.signer).map_err(mls)?.tls_serialize_detached().map_err(mls)
+    }
+
+    /// Whether members have asked to leave and nobody has committed it yet.
+    pub fn has_pending(&self) -> bool {
+        self.mls.pending_proposals().next().is_some()
+    }
+
+    /// Commit the proposals waiting in the group: members' requests to leave.
+    pub fn commit_pending(&mut self, device: &Device) -> Result<Commit> {
+        if !self.has_pending() {
+            return Err(Error::NotAllowed("nothing is waiting to be committed".into()));
+        }
+        let (commit, welcome, _) = self.mls.commit_to_pending_proposals(&device.provider, &device.signer).map_err(mls)?;
+        self.pending_adds = false;
+        Ok(Commit { commit: commit.tls_serialize_detached().map_err(mls)?, welcome: welcome.map(|w| w.tls_serialize_detached()).transpose().map_err(mls)? })
     }
 
     // === Sending ===
@@ -511,7 +651,7 @@ impl Group {
         if svc.kind != kind {
             return Err(Error::NotAllowed(format!("{} is not a {kind:?} service", svc.name)));
         }
-        if !self.policy.service(service).may_send.contains(self.policy.role_of(&device.user)) {
+        if !self.policy.may(&device.user, self.policy.service(service).may_send) {
             return Err(Error::NotAllowed(format!("{} may not send on {}", device.user, svc.name)));
         }
         Ok(())
@@ -605,7 +745,7 @@ impl Group {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::{Role, ServicePolicy};
+    use crate::policy::{Roles, ServicePolicy, OWNER};
     use crate::service::Service;
 
     const NOTES: ServiceId = 1;
@@ -704,7 +844,7 @@ mod tests {
         assert_eq!(a.epoch(), 1);
         // Once Alice makes Bob an admin, the same kind of commit goes through.
         let mut p = a.policy().clone();
-        p.roles.insert("bob".into(), Role::Admin);
+        p.members.insert("bob".into(), Roles::of(&[OWNER]));
         let c = a.change(&alice, services(), p).unwrap();
         a.confirm(&alice, &Unverified).unwrap();
         b.discard(&bob).unwrap();
@@ -730,6 +870,55 @@ mod tests {
         let opened = b.open(&old_note, &Unverified).unwrap();
         assert_eq!((opened.sender.as_str(), opened.body.as_slice()), ("alice", b"before bob".as_slice()));
         assert_eq!(b.open(&old_secret, &Unverified), Err(Error::NoKey { service: SECRET, epoch: 0 }));
+    }
+
+    #[test]
+    fn a_member_leaves_by_asking_and_someone_commits_it() {
+        let (alice, mut a, bob, mut b) = pair();
+        let ask = b.leave(&bob).unwrap();
+        assert_eq!(a.process(&alice, &ask, &Unverified).unwrap(), Incoming::Leaving("bob".into()));
+        assert!(a.has_pending());
+        let c = a.commit_pending(&alice).unwrap();
+        a.confirm(&alice, &Unverified).unwrap();
+        assert_eq!(b.process(&bob, &c.commit, &Unverified).unwrap(), Incoming::Removed);
+        assert_eq!(a.people().keys().cloned().collect::<Vec<_>>(), ["alice"]);
+    }
+
+    #[test]
+    fn a_member_cannot_propose_removing_someone_else() {
+        let (alice, mut a, bob, mut b) = pair();
+        let leaf = a.leaf();
+        let (msg, _) = b.mls.propose_remove_member(&bob.provider, &bob.signer, LeafNodeIndex::new(leaf)).unwrap();
+        let bytes = msg.tls_serialize_detached().unwrap();
+        assert!(matches!(a.process(&alice, &bytes, &Unverified), Err(Error::NotAllowed(_))));
+    }
+
+    #[test]
+    fn devices_and_groups_survive_a_save_and_restore() {
+        let (alice, mut a, bob, b) = pair();
+        let old = a.seal(&alice, NOTES, b"before the reload").unwrap();
+        let (saved_bob, saved_b) = (bob.save().unwrap(), b.save());
+        drop((bob, b));
+        let bob = Device::restore(&saved_bob).unwrap();
+        let mut b = Group::restore(&bob, &saved_b).unwrap();
+        assert_eq!(b.epoch(), a.epoch());
+        assert_eq!(b.open(&old, &Unverified).unwrap().body, b"before the reload");
+        // The restored device keeps working: it writes, and follows commits.
+        let rec = b.seal(&bob, NOTES, b"after").unwrap();
+        assert_eq!(record::parse(&rec).unwrap().header.seq, 0);
+        assert_eq!(a.open(&rec, &Unverified).unwrap().sender, "bob");
+        let c = a.rotate(&alice).unwrap();
+        a.confirm(&alice, &Unverified).unwrap();
+        assert_eq!(b.process(&bob, &c.commit, &Unverified).unwrap(), Incoming::Epoch(2));
+        assert_eq!(a.sframe_base(&alice, VOICE).unwrap(), b.sframe_base(&bob, VOICE).unwrap());
+    }
+
+    #[test]
+    fn a_saved_group_needs_its_own_device() {
+        let (_alice, a, _bob, _b) = pair();
+        let stranger = Device::new("mallory").unwrap();
+        assert!(Group::restore(&stranger, &a.save()).is_err());
+        assert!(Device::restore(b"nonsense").is_err());
     }
 
     #[test]

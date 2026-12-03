@@ -51,7 +51,7 @@ async fn members_talk_through_the_relay_and_a_removed_member_drops_out() {
     let issuer = Issuer::new(SECRET);
     let gid = a.id();
     let join = |device: &Device, group: &Group| {
-        let role = Some(group.policy().role_of(device.user()));
+        let role = Some(group.policy().roles_of(device.user()));
         let at = Room { group: &gid, services: group.services(), policy: group.policy(), service: VOICE };
         let grant = issuer.grant(at, &device.public_key(), role, now_ms()).unwrap();
         Connect { room: room(&gid, VOICE), grant: Some(grant), revoke: None }.url(&base)

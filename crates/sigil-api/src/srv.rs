@@ -90,6 +90,10 @@ pub fn refused(e: sigil::Error) -> Failure {
         E::Expired => forbidden("expired"),
         E::WrongAudience => forbidden("meant for another server"),
         E::Mls(m) => invalid(m),
+        E::Storage(m) => {
+            eprintln!("[sigil] storage: {m}");
+            fail(ApiError::Unavailable { message: "The server couldn't do that right now.".into() })
+        }
     }
 }
 
@@ -217,7 +221,7 @@ pub mod ops {
 
     pub fn claim_key_package(device: &str) -> Result<Option<String>, Failure> {
         let device = hex::decode(device).ok_or_else(|| invalid("a device is its key in hex"))?;
-        Ok(hub().claim_key_package(&device).map(|kp| b64::encode(&kp)))
+        Ok(hub().claim_key_package(&device).map_err(refused)?.map(|kp| b64::encode(&kp)))
     }
 
     pub fn create_group(me: &DeviceId, group_info: &str) -> Result<String, Failure> {
@@ -254,8 +258,22 @@ pub mod ops {
         Ok(accepted.epoch)
     }
 
-    pub fn welcomes(me: &DeviceId) -> Vec<String> {
-        hub().welcomes(me).iter().map(|w| b64::encode(w)).collect()
+    /// Pass a member's request to leave to the group's other devices.
+    pub fn propose(me: &DeviceId, group: &str, proposal: &str) -> Result<(), Failure> {
+        let gid = group_id(group)?;
+        let bytes = bytes(proposal, "proposal")?;
+        let to = {
+            let mut hub = hub();
+            member(&hub, gid, me)?;
+            hub.propose(gid, &bytes).map_err(refused)?
+        };
+        let others: Vec<DeviceId> = to.into_iter().filter(|d| d != me).collect();
+        app().router.send(&others, Down::Proposal { group: group.to_string(), proposal: proposal.to_string() });
+        Ok(())
+    }
+
+    pub fn welcomes(me: &DeviceId) -> Result<Vec<String>, Failure> {
+        Ok(hub().welcomes(me).map_err(refused)?.iter().map(|w| b64::encode(w)).collect())
     }
 
     /// Deliver a reliable realtime message to the group's other devices.
@@ -309,7 +327,7 @@ pub mod ops {
             .grant(
                 sigil_relay::Room { group: &gid, services: hub.services(gid).map_err(refused)?, policy: hub.policy(gid).map_err(refused)?, service },
                 me,
-                hub.role(gid, me),
+                hub.roles(gid, me),
                 now_ms(),
             )
             .map_err(|e| forbidden(format!("{e:?}")))?;
@@ -396,7 +414,7 @@ mod tests {
         a.confirm(&alice, &Unverified).unwrap();
         let Some(Down::Welcome { welcome }) = bob_live.recv().await else { panic!("Bob is welcomed live") };
         let mut b = Group::join(&bob, &b64::decode(&welcome).unwrap(), &Unverified).unwrap();
-        assert!(ops::welcomes(&me_b).len() == 1, "and can fetch it");
+        assert!(ops::welcomes(&me_b).unwrap().len() == 1, "and can fetch it");
 
         // A record, stored and announced.
         let rec = a.seal(&alice, 1, b"hello").unwrap();

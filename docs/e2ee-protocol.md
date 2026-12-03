@@ -366,22 +366,28 @@ replays records in different processes and compares roots.
 
 ## 9. Admin policy
 
-Group policy is a second GroupContext extension, `sigil_policy` (type `0xF5A2`):
+Group policy is a second GroupContext extension, `sigil_policy` (type `0xF5A2`).
+Its roles are the app's own: a group names up to 64, numbered 0–63. Role 0,
+*everyone*, is held by every member without being assigned; a member may hold
+any number of the others. Every permission is a set of roles, held by anyone
+with any role in it.
 
 ```text
 Policy {
-  roles:    map<user id, Role>                 // owner, admin, member, …
-  may_add:      set<Role>
-  may_remove:   set<Role>
-  may_change_policy: set<Role>
+  names:   map<role, name>                     // e.g. 1 = owner, 2 = moderator
+  members: map<user id, set<role>>             // beyond everyone
+  may_add:           set<role>
+  may_remove:        set<role>
+  may_moderate:      set<role>                 // record.delete of others' records (§11.1)
+  may_change_policy: set<role>
   services: map<service id, {
-    may_send:         set<Role>
+    may_send:         set<role>
     // stateful only:
     history:          Full | None                   // §7.2
     rotate_every:     duration | none               // key-update commits on a schedule
     checkpoint_every: records: u32 | none           // §7.3
-    may_checkpoint:   set<Role>
-    trust_checkpoint: { people: u8, or_any_of: set<Role> }   // e.g. 2 people, or 1 admin
+    may_checkpoint:   set<role>
+    trust_checkpoint: { people: u8, or_any_of: set<role> }   // e.g. 2 people, or any moderator
   }>
 }
 ```
@@ -397,6 +403,9 @@ brings (§5.3).
 - `may_send` is enforced in two places: members drop records and messages from
   a role not allowed to send, and the server and relay are told, so they can
   refuse them before fan-out.
+- Leaving needs no role. A member sends a proposal to remove their own leaf,
+  on its own; the server and members accept that one proposal alone, and any
+  member then commits it. Every other change comes inside a commit.
 - Server-side bans still work and still matter: the server can stop serving a
   person. It cannot let anyone in.
 
@@ -453,8 +462,8 @@ Actions are a registry of kinds, like services. Three are defined here.
 
 `record.delete` asks the server to drop a stored record's ciphertext (and any
 blob it points to). The body names the record by group, service and server
-sequence. The server accepts it from the record's sender, or from a role the
-policy allows to moderate, and keeps the signed action as a tombstone, so
+sequence. The server accepts it from the record's sender, or from anyone holding a
+role in the policy's `may_moderate`, and keeps the signed action as a tombstone, so
 members can see who asked for a deletion. The server could always drop data
 silently; the action is what lets everyone tell a legitimate deletion from
 one the server made up.
@@ -463,7 +472,7 @@ one the server made up.
 sequence that a trusted checkpoint covers (§7.3). Checkpoints and cosigns are
 sealed, so the server can't judge trust itself; it takes a prune from someone
 the policy's `trust_checkpoint.or_any_of` already trusts on their own, or from
-a role that may remove members. Members can audit every prune: the signed
+someone holding a role in `may_moderate`. Members can audit every prune: the signed
 action is kept as a tombstone.
 
 ### 11.2 Push notifications through the identity service

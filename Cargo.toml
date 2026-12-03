@@ -124,3 +124,16 @@ media-stream       = { path = "../idealyst-native/crates/sdk/client/media-stream
 media-stream = { path = "../idealyst-native/crates/sdk/client/media-stream" }
 web-glue     = { path = "../idealyst-native/crates/runtime/web-glue" }
 runtime-tls  = { path = "../idealyst-native/crates/runtime/tls" }
+
+# Sigil's vault stretches passwords with 600k PBKDF2 rounds; unoptimised, a
+# debug build takes seconds per open. Optimising just the hash crates keeps
+# tests and dev builds quick.
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.pbkdf2]
+opt-level = 3
+# pbkdf2 is generic, so its rounds compile into sigil itself.
+[profile.dev.package.sigil]
+opt-level = 3

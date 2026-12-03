@@ -34,12 +34,21 @@ pub mod keys;
 pub mod policy;
 pub mod record;
 pub mod service;
+pub mod vault;
 mod wire;
 
 pub use group::{Commit, Credentials, Device, Group, Incoming, Unverified};
 pub use keys::StateKey;
-pub use policy::{Policy, Role};
+pub use policy::{Policy, Role, Roles};
 pub use service::{Kind, Service, ServiceId, Services};
+
+/// `N` random bytes from the platform (the Web Crypto API in a browser),
+/// through the same provider Sigil's MLS uses, so an app needs no source of
+/// its own.
+pub fn random<const N: usize>() -> [u8; N] {
+    use openmls_traits::random::OpenMlsRand;
+    openmls_rust_crypto::RustCrypto::default().random_array().expect("the platform's randomness")
+}
 
 /// A person, as the identity service names them (`user@identity-domain`).
 pub type UserId = String;
@@ -71,6 +80,8 @@ pub enum Error {
     WrongAudience,
     /// openmls refused.
     Mls(String),
+    /// Where a server keeps things failed.
+    Storage(String),
 }
 
 impl std::fmt::Display for Error {
@@ -86,6 +97,7 @@ impl std::fmt::Display for Error {
             Error::Expired => f.write_str("action expired"),
             Error::WrongAudience => f.write_str("action meant for someone else"),
             Error::Mls(why) => write!(f, "mls: {why}"),
+            Error::Storage(why) => write!(f, "storage: {why}"),
         }
     }
 }

@@ -25,6 +25,8 @@ pub enum Down {
     Pong,
     /// A commit another device made in a group this device is in.
     Commit { group: String, commit: String },
+    /// A member asked to leave a group: commit it (`Group::commit_pending`).
+    Proposal { group: String, proposal: String },
     /// This device was added to a group.
     Welcome { welcome: String },
     /// A reliable realtime message.

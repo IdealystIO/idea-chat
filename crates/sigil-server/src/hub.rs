@@ -4,15 +4,16 @@ use std::collections::{BTreeMap, HashMap};
 
 use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::*;
+use openmls::storage::PublicStorageProvider;
 use openmls_memory_storage::MemoryStorage;
 use openmls_rust_crypto::RustCrypto;
 use sigil::action::{self, ReplayGuard};
 use sigil::group::{describe_commit, read_extensions};
-use sigil::policy::Role;
+use sigil::policy::Roles;
 use sigil::record::{self, RecordKind};
 use sigil::{Credentials, Error, GroupId, Kind, Policy, Result, ServiceId, Services, UserId};
 
-use crate::store::Store;
+use crate::store::{RosterRows, Store};
 use crate::DeviceId;
 
 fn mls<E: std::fmt::Debug>(e: E) -> Error {
@@ -51,7 +52,9 @@ impl Tracked {
         self.roster_at(self.epoch())?.values().find(|(_, d)| d == device).map(|(u, _)| u)
     }
 
-    fn refresh(&mut self, creds: &impl Credentials) -> Result<()> {
+    /// Read the current epoch's services, policy and roster. Returns the
+    /// roster to store.
+    fn refresh(&mut self, creds: &impl Credentials) -> Result<(u64, RosterRows)> {
         let (services, policy) = read_extensions(self.public.group_context().extensions())?;
         let mut roster = Roster::new();
         for m in self.public.members() {
@@ -61,8 +64,9 @@ impl Tracked {
         self.services = services;
         self.policy = policy;
         let epoch = self.epoch();
+        let rows = roster.iter().map(|(leaf, (u, d))| (*leaf, u.clone(), d.clone())).collect();
         self.rosters.insert(epoch, roster);
-        Ok(())
+        Ok((epoch, rows))
     }
 }
 
@@ -83,14 +87,18 @@ pub enum Done {
     Pruned { service: ServiceId, removed: usize },
 }
 
-pub struct Hub<S: Store, C: Credentials> {
+/// The hub. `P` keeps groups' MLS state: memory by default, or any openmls
+/// storage provider (openmls's SQLite one, say).
+pub struct Hub<S: Store, C: Credentials, P: PublicStorageProvider = MemoryStorage> {
     /// This server's name: the audience actions and sign-ins must name.
     name: String,
     store: S,
     creds: C,
     crypto: RustCrypto,
-    storage: MemoryStorage,
+    storage: P,
     groups: HashMap<GroupId, Tracked>,
+    /// Nonces of actions taken. In memory: after a restart an action could
+    /// be taken again within its lifetime (minutes).
     guard: ReplayGuard,
 }
 
@@ -98,21 +106,48 @@ fn parse(bytes: &[u8]) -> Result<MlsMessageBodyIn> {
     Ok(MlsMessageIn::tls_deserialize_exact(bytes).map_err(mls)?.extract())
 }
 
-impl<S: Store, C: Credentials> Hub<S, C> {
-    pub fn new(name: &str, store: S, creds: C) -> Hub<S, C> {
-        Hub {
+impl<S: Store, C: Credentials> Hub<S, C, MemoryStorage> {
+    /// A hub that keeps groups' MLS state in memory.
+    pub fn new(name: &str, store: S, creds: C) -> Hub<S, C, MemoryStorage> {
+        Hub::open(name, store, creds, MemoryStorage::default()).expect("an empty store opens")
+    }
+}
+
+impl<S: Store, C: Credentials, P: PublicStorageProvider> Hub<S, C, P> {
+    /// A hub over what `store` and `storage` already hold: every group it
+    /// followed before, at the epoch it reached.
+    pub fn open(name: &str, store: S, creds: C, storage: P) -> Result<Hub<S, C, P>> {
+        let mut groups = HashMap::new();
+        for id in store.groups()? {
+            let public = PublicGroup::load(&storage, &openmls::group::GroupId::from_slice(&id))
+                .map_err(mls)?
+                .ok_or(Error::Mls("a followed group's MLS state is missing".into()))?;
+            let (services, policy) = read_extensions(public.group_context().extensions())?;
+            let rosters = store
+                .rosters(id)?
+                .into_iter()
+                .map(|(epoch, rows)| (epoch, rows.into_iter().map(|(leaf, u, d)| (leaf, (u, d))).collect()))
+                .collect();
+            groups.insert(id, Tracked { public, services, policy, rosters });
+        }
+        Ok(Hub {
             name: name.to_string(),
             store,
             creds,
             crypto: RustCrypto::default(),
-            storage: MemoryStorage::default(),
-            groups: HashMap::new(),
+            storage,
+            groups,
             guard: ReplayGuard::default(),
-        }
+        })
     }
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Stop, handing back what it kept, for [`Hub::open`] to start from.
+    pub fn into_parts(self) -> (S, P) {
+        (self.store, self.storage)
     }
 
     fn group(&self, id: GroupId) -> Result<&Tracked> {
@@ -132,16 +167,15 @@ impl<S: Store, C: Credentials> Hub<S, C> {
             return Err(Error::NotAllowed("a device may only publish its own KeyPackages".into()));
         }
         self.creds.verify(leaf.credential(), leaf.signature_key().as_slice())?;
-        self.store.put_key_package(device, bytes);
-        Ok(())
+        self.store.put_key_package(device, bytes)
     }
 
     /// Hand out one of `device`'s KeyPackages. Each goes to one caller.
-    pub fn claim_key_package(&mut self, device: &DeviceId) -> Option<Vec<u8>> {
+    pub fn claim_key_package(&mut self, device: &DeviceId) -> Result<Option<Vec<u8>>> {
         self.store.take_key_package(device)
     }
 
-    pub fn key_packages_left(&self, device: &DeviceId) -> usize {
+    pub fn key_packages_left(&self, device: &DeviceId) -> Result<usize> {
         self.store.key_packages_left(device)
     }
 
@@ -160,13 +194,20 @@ impl<S: Store, C: Credentials> Hub<S, C> {
         let tree = info.extensions().ratchet_tree().ok_or(Error::Malformed("group info without a ratchet tree"))?.ratchet_tree().clone();
         let (public, _) = PublicGroup::from_external(&self.crypto, &self.storage, tree, info, ProposalStore::new()).map_err(mls)?;
         let mut t = Tracked { public, services: Services::new(), policy: Policy::new(""), rosters: BTreeMap::new() };
-        t.refresh(&self.creds)?;
+        let (epoch, rows) = t.refresh(&self.creds)?;
         let members = t.devices();
         if members != [device.clone()] {
             return Err(Error::NotAllowed("a new group must have its creator as its only member".into()));
         }
+        self.store.put_group(id)?;
+        self.store.put_roster(id, epoch, rows)?;
         self.groups.insert(id, t);
         Ok(id)
+    }
+
+    /// Every group the hub follows.
+    pub fn groups(&self) -> Vec<GroupId> {
+        self.groups.keys().copied().collect()
     }
 
     pub fn epoch(&self, group: GroupId) -> Result<u64> {
@@ -214,19 +255,51 @@ impl<S: Store, C: Credentials> Hub<S, C> {
         t.policy.check(&change)?;
         let notify = t.devices();
         t.public.merge_commit(&self.storage, *staged).map_err(mls)?;
-        t.refresh(creds)?;
+        let (new_epoch, rows) = t.refresh(creds)?;
+        self.store.put_roster(group, new_epoch, rows)?;
         let welcomed: Vec<DeviceId> = t.devices().into_iter().filter(|d| !notify.contains(d)).collect();
         let epoch = t.epoch();
         match (welcome, welcomed.is_empty()) {
-            (Some(w), false) => welcomed.iter().for_each(|d| self.store.put_welcome(d, w.clone())),
+            (Some(w), false) => {
+                for d in &welcomed {
+                    self.store.put_welcome(d, w.clone())?;
+                }
+            }
             (None, false) => return Err(Error::Malformed("a commit that adds devices needs its welcome")),
             _ => {}
         }
         Ok(Accepted { epoch, notify, welcomed })
     }
 
+    /// Take a member's request to leave, and hold it for the commit that
+    /// carries it out. Returns who to pass it to. A member may propose only
+    /// their own removal on its own; everything else comes in a commit.
+    pub fn propose(&mut self, group: GroupId, bytes: &[u8]) -> Result<Vec<DeviceId>> {
+        let MlsMessageBodyIn::PublicMessage(msg) = parse(bytes)? else {
+            return Err(Error::Malformed("proposals travel as public messages"));
+        };
+        let crypto = &self.crypto;
+        let t = self.groups.get_mut(&group).ok_or(Error::NotAllowed("no such group".into()))?;
+        if msg.epoch().as_u64() != t.epoch() {
+            return Err(Error::NotAllowed(format!("stale proposal: the group is at epoch {}", t.epoch())));
+        }
+        let processed = t.public.process_message(crypto, msg).map_err(mls)?;
+        let Sender::Member(leaf) = *processed.sender() else {
+            return Err(Error::NotAllowed("only members may propose".into()));
+        };
+        let ProcessedMessageContent::ProposalMessage(queued) = processed.into_content() else {
+            return Err(Error::Malformed("not a proposal"));
+        };
+        let leaving = matches!(queued.proposal(), Proposal::Remove(rm) if rm.removed() == leaf);
+        if !leaving {
+            return Err(Error::NotAllowed("the only proposal a member may send alone is to leave".into()));
+        }
+        t.public.add_proposal(&self.storage, *queued).map_err(mls)?;
+        Ok(t.devices())
+    }
+
     /// Welcomes waiting for `device`.
-    pub fn welcomes(&mut self, device: &DeviceId) -> Vec<Vec<u8>> {
+    pub fn welcomes(&mut self, device: &DeviceId) -> Result<Vec<Vec<u8>>> {
         self.store.take_welcomes(device)
     }
 
@@ -252,21 +325,20 @@ impl<S: Store, C: Credentials> Hub<S, C> {
         let (user, key) = t.holder(h.epoch, h.sender)?;
         record::verify(&parsed, key)?;
         let rules = t.policy.service(h.service);
-        let role = t.policy.role_of(user);
         let allowed = match h.kind {
-            RecordKind::Data => rules.may_send.contains(role),
-            RecordKind::Checkpoint => rules.may_checkpoint.contains(role),
+            RecordKind::Data => t.policy.may(user, rules.may_send),
+            RecordKind::Checkpoint => t.policy.may(user, rules.may_checkpoint),
             RecordKind::Link | RecordKind::Cosign => true,
         };
         if !allowed {
             return Err(Error::NotAllowed(format!("{user} may not write {:?} records on {}", h.kind, svc.name)));
         }
-        Ok(self.store.append(group, h.service, bytes))
+        self.store.append(group, h.service, bytes)
     }
 
     pub fn records(&self, group: GroupId, service: ServiceId, after: u64, limit: usize) -> Result<Vec<(u64, Vec<u8>)>> {
         self.group(group)?.services.get(service)?;
-        Ok(self.store.records(group, service, after, limit.min(1000)))
+        self.store.records(group, service, after, limit.min(1000))
     }
 
     // === Reliable messages ===
@@ -309,18 +381,17 @@ impl<S: Store, C: Credentials> Hub<S, C> {
         if body.len() != 10 {
             return Err(Error::Malformed("action body"));
         }
-        let role = t.policy.role_of(&user);
-        let moderator = t.policy.may_remove.contains(role);
+        let moderator = t.policy.may(&user, t.policy.may_moderate);
         let done = match action.kind.as_str() {
             // Body: service ‖ server sequence of the record.
             "record.delete" => {
-                let rec = self.store.record(group, service, seq).ok_or(Error::NotAllowed("no such record".into()))?;
+                let rec = self.store.record(group, service, seq)?.ok_or(Error::NotAllowed("no such record".into()))?;
                 let h = record::parse(&rec)?.header;
                 let author = &t.holder(h.epoch, h.sender)?.0;
                 if author != &user && !moderator {
                     return Err(Error::NotAllowed(format!("{user} may not delete {author}'s record")));
                 }
-                self.store.remove(group, service, seq, &|s, _| s == seq);
+                self.store.remove(group, service, seq, &|s, _| s == seq)?;
                 Done::Deleted { service, seq }
             }
             // Body: service ‖ the server sequence a trusted checkpoint covers
@@ -329,28 +400,28 @@ impl<S: Store, C: Credentials> Hub<S, C> {
             // on their own, or a moderator.
             "records.prune" => {
                 let rules = t.policy.service(service);
-                if !(rules.trust_checkpoint.or_any_of.contains(role) || moderator) {
+                if !(t.policy.may(&user, rules.trust_checkpoint.or_any_of) || moderator) {
                     return Err(Error::NotAllowed(format!("{user} may not prune")));
                 }
                 let data = |_: u64, r: &[u8]| record::parse(r).is_ok_and(|p| p.header.kind == RecordKind::Data);
-                let removed = self.store.remove(group, service, seq, &data);
+                let removed = self.store.remove(group, service, seq, &data)?;
                 Done::Pruned { service, removed }
             }
             other => return Err(Error::NotAllowed(format!("unknown action {other}"))),
         };
-        self.store.tombstone(group, bytes.to_vec());
+        self.store.tombstone(group, bytes.to_vec())?;
         Ok(done)
     }
 
     /// Signed actions that removed records, for members to audit.
-    pub fn tombstones(&self, group: GroupId) -> Vec<Vec<u8>> {
+    pub fn tombstones(&self, group: GroupId) -> Result<Vec<Vec<u8>>> {
         self.store.tombstones(group)
     }
 
-    /// The role `device`'s person holds in `group`, if it's a member.
-    pub fn role(&self, group: GroupId, device: &[u8]) -> Option<Role> {
+    /// The roles `device`'s person holds in `group`, if it's a member.
+    pub fn roles(&self, group: GroupId, device: &[u8]) -> Option<Roles> {
         let t = self.groups.get(&group)?;
-        t.member(device).map(|u| t.policy.role_of(u))
+        t.member(device).map(|u| t.policy.roles_of(u))
     }
 }
 
@@ -399,12 +470,12 @@ mod tests {
 
         let mut a = Group::create(&alice, [5; 16], services(), policy(), &Unverified).unwrap();
         let id = hub.create(&alice.public_key(), &a.group_info(&alice).unwrap()).unwrap();
-        let kp = hub.claim_key_package(&bob.public_key()).unwrap();
+        let kp = hub.claim_key_package(&bob.public_key()).unwrap().unwrap();
         let c = a.add(&alice, &[kp], &Unverified).unwrap();
         let accepted = hub.commit(id, &c.commit, c.welcome).unwrap();
         assert_eq!(accepted, Accepted { epoch: 1, notify: vec![alice.public_key()], welcomed: vec![bob.public_key()] });
         a.confirm(&alice, &Unverified).unwrap();
-        let welcome = hub.welcomes(&bob.public_key()).pop().unwrap();
+        let welcome = hub.welcomes(&bob.public_key()).unwrap().pop().unwrap();
         let b = Group::join(&bob, &welcome, &Unverified).unwrap();
         World { hub, alice, a, bob, b, id }
     }
@@ -414,7 +485,7 @@ mod tests {
         let mut w = world();
         assert_eq!(w.hub.epoch(w.id).unwrap(), 1);
         assert!(w.hub.is_member(w.id, &w.bob.public_key()));
-        assert_eq!(w.hub.claim_key_package(&w.bob.public_key()), None, "each KeyPackage is handed out once");
+        assert_eq!(w.hub.claim_key_package(&w.bob.public_key()).unwrap(), None, "each KeyPackage is handed out once");
 
         let rec = w.a.seal(&w.alice, NOTES, b"hi bob").unwrap();
         let seq = w.hub.post(w.id, rec).unwrap();
@@ -448,6 +519,38 @@ mod tests {
         assert_eq!(w.hub.post(w.id, forged), Err(Error::Unauthentic));
         // A KeyPackage published for someone else.
         assert!(w.hub.publish_key_package(&w.alice.public_key(), carol.key_package().unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_member_leaves_through_the_hub() {
+        let mut w = world();
+        let ask = w.b.leave(&w.bob).unwrap();
+        assert_eq!(w.hub.propose(w.id, &ask).unwrap().len(), 2);
+        assert_eq!(w.a.process(&w.alice, &ask, &Unverified).unwrap(), Incoming::Leaving("bob".into()));
+        let c = w.a.commit_pending(&w.alice).unwrap();
+        w.hub.commit(w.id, &c.commit, None).unwrap();
+        w.a.confirm(&w.alice, &Unverified).unwrap();
+        assert!(!w.hub.is_member(w.id, &w.bob.public_key()));
+        assert_eq!(w.b.process(&w.bob, &c.commit, &Unverified).unwrap(), Incoming::Removed);
+    }
+
+    #[test]
+    fn a_hub_reopens_from_what_it_kept() {
+        let mut w = world();
+        let rec = w.a.seal(&w.alice, NOTES, b"kept").unwrap();
+        w.hub.post(w.id, rec.clone()).unwrap();
+        let (store, storage) = w.hub.into_parts();
+        let mut hub = Hub::open(HUB, store, Unverified, storage).unwrap();
+        assert_eq!(hub.epoch(w.id).unwrap(), 1);
+        assert!(hub.is_member(w.id, &w.bob.public_key()));
+        assert_eq!(hub.records(w.id, NOTES, 0, 10).unwrap(), vec![(1, rec)]);
+        // Signatures still check against the roster it remembered…
+        let after = w.b.seal(&w.bob, NOTES, b"after").unwrap();
+        assert_eq!(hub.post(w.id, after).unwrap(), 2);
+        // …and the next commit lands on the epoch it reached.
+        let c = w.a.remove(&w.alice, &["bob"]).unwrap();
+        assert_eq!(hub.commit(w.id, &c.commit, None).unwrap().epoch, 2);
+        assert!(!hub.is_member(w.id, &w.bob.public_key()));
     }
 
     fn action(w: &World, device: &Device, kind: &str, body: Vec<u8>, now: u64) -> Vec<u8> {
@@ -487,7 +590,7 @@ mod tests {
         let mod_ = action(&w, &w.alice, "record.delete", at(NOTES, seq), 13);
         assert!(w.hub.act(&mod_, 13).is_ok());
         assert_eq!(w.hub.records(w.id, NOTES, 0, 10).unwrap().len(), 1);
-        assert_eq!(w.hub.tombstones(w.id).len(), 2);
+        assert_eq!(w.hub.tombstones(w.id).unwrap().len(), 2);
     }
 
     #[test]

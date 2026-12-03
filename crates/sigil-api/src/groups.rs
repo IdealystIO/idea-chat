@@ -37,10 +37,17 @@ pub async fn commit(group: String, commit: String, welcome: Option<String>, me: 
     ops::commit(&device_of(&me.0)?, &group, &commit, welcome.as_deref())
 }
 
+/// Ask to leave a group (`Group::leave`). Another member commits it.
+#[server(path = "sigil/propose", tags(limit = "30/min"))]
+pub async fn propose(group: String, proposal: String, me: Auth<Principal>) -> Answer<()> {
+    use crate::srv::{device_of, ops};
+    ops::propose(&device_of(&me.0)?, &group, &proposal)
+}
+
 /// Welcomes waiting for this device.
 #[server(path = "sigil/welcomes")]
 pub async fn welcomes(me: Auth<Principal>) -> Answer<Vec<String>> {
-    Ok(crate::srv::ops::welcomes(&crate::srv::device_of(&me.0)?))
+    crate::srv::ops::welcomes(&crate::srv::device_of(&me.0)?)
 }
 
 /// Deliver a reliable realtime message to the group's other devices.

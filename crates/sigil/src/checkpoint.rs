@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use sha2::{Digest, Sha256};
 
 use crate::blob::BlobRef;
-use crate::policy::{Role, TrustRule};
+use crate::policy::{Roles, TrustRule};
 use crate::wire::{Reader, Writer};
 use crate::{Error, Result, UserId};
 
@@ -183,7 +183,7 @@ pub fn evaluate(
     root: &Hash,
     signers: &[(UserId, Hash)],
     rule: TrustRule,
-    role_of: impl Fn(&str) -> Role,
+    roles_of: impl Fn(&str) -> Roles,
     people: usize,
 ) -> Trust {
     let mut roots: BTreeMap<Hash, BTreeSet<UserId>> = BTreeMap::new();
@@ -194,7 +194,7 @@ pub fn evaluate(
         return Trust::Disputed { roots };
     }
     let agree = roots.remove(root).unwrap_or_default();
-    if agree.iter().any(|u| rule.or_any_of.contains(role_of(u))) {
+    if agree.iter().any(|u| rule.or_any_of.intersects(roles_of(u))) {
         return Trust::Trusted;
     }
     let need = (rule.people as usize).min(people).max(1);
@@ -208,7 +208,7 @@ pub fn evaluate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::Roles;
+    use crate::policy::Role;
 
     fn state() -> BTreeMap<Vec<u8>, Vec<u8>> {
         BTreeMap::from([(b"a".to_vec(), b"one".to_vec()), (b"b".to_vec(), b"two".to_vec()), (b"c".to_vec(), b"three".to_vec())])
@@ -253,14 +253,16 @@ mod tests {
     }
 
     fn rule() -> TrustRule {
-        TrustRule { people: 2, or_any_of: Roles::of(&[Role::Admin]) }
+        TrustRule { people: 2, or_any_of: Roles::of(&[ADMIN]) }
     }
 
-    fn role(u: &str) -> Role {
+    const ADMIN: Role = Role(1);
+
+    fn role(u: &str) -> Roles {
         if u == "admin" {
-            Role::Admin
+            Roles::of(&[ADMIN])
         } else {
-            Role::Member
+            Roles::EVERYONE
         }
     }
 

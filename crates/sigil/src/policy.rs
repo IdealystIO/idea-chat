@@ -1,12 +1,16 @@
-//! Group policy (spec §9): who may change the group, and each service's
-//! rules.
+//! Group policy (spec §9): the roles a group defines, who holds them, what
+//! each may do to the group, and each service's rules.
+//!
+//! Roles are the app's own. A group names up to 64 of them; role 0,
+//! [`Role::EVERYONE`], is held by every member without being assigned, and
+//! a member may hold any number of the others. Every permission is a set of
+//! roles, and a member has it when they hold any role in the set.
 //!
 //! The policy lives in the group's GroupContext, so every member holds the
 //! same one, and so does the server: commits are sent in the clear, which is
-//! what lets a server enforce `may_send` and check a checkpoint's trust
-//! without reading anything. Members check every commit against the policy
-//! of the epoch it applies to ([`Policy::check`]); one that fails never
-//! becomes an epoch.
+//! what lets a server enforce `may_send` without reading anything. Members
+//! check every commit against the policy of the epoch it applies to
+//! ([`Policy::check`]); one that fails never becomes an epoch.
 
 use std::collections::BTreeMap;
 
@@ -14,48 +18,39 @@ use crate::service::ServiceId;
 use crate::wire::{Reader, Writer};
 use crate::{Error, Result, UserId};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Role {
-    Member,
-    Admin,
-    Owner,
-}
+/// A role a group defines, numbered 0–63.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Role(pub u8);
 
 impl Role {
-    fn code(self) -> u8 {
-        match self {
-            Role::Member => 0,
-            Role::Admin => 1,
-            Role::Owner => 2,
-        }
-    }
-    fn from_code(c: u8) -> Result<Role> {
-        match c {
-            0 => Ok(Role::Member),
-            1 => Ok(Role::Admin),
-            2 => Ok(Role::Owner),
-            _ => Err(Error::Malformed("role")),
-        }
-    }
+    /// Held by every member.
+    pub const EVERYONE: Role = Role(0);
+    pub const MAX: u8 = 63;
 }
 
 /// A set of roles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Roles(u8);
+pub struct Roles(u64);
 
 impl Roles {
     pub const NONE: Roles = Roles(0);
-    pub const ALL: Roles = Roles(0b111);
+    /// Every member: the set holding only [`Role::EVERYONE`].
+    pub const EVERYONE: Roles = Roles(1);
 
     pub fn of(roles: &[Role]) -> Roles {
-        Roles(roles.iter().fold(0, |m, r| m | 1 << r.code()))
-    }
-    /// `role` and every role above it.
-    pub fn at_least(role: Role) -> Roles {
-        Roles::of(&[Role::Member, Role::Admin, Role::Owner].into_iter().filter(|r| *r >= role).collect::<Vec<_>>())
+        Roles(roles.iter().fold(0, |m, r| m | 1u64 << (r.0 & Role::MAX)))
     }
     pub fn contains(self, role: Role) -> bool {
-        self.0 & (1 << role.code()) != 0
+        role.0 <= Role::MAX && self.0 & (1u64 << role.0) != 0
+    }
+    pub fn intersects(self, other: Roles) -> bool {
+        self.0 & other.0 != 0
+    }
+    pub fn with(self, role: Role) -> Roles {
+        Roles(self.0 | Roles::of(&[role]).0)
+    }
+    pub fn iter(self) -> impl Iterator<Item = Role> {
+        (0..=Role::MAX).filter(move |r| self.0 & (1u64 << r) != 0).map(Role)
     }
 }
 
@@ -72,7 +67,7 @@ pub enum History {
 pub struct TrustRule {
     /// Distinct people who must agree, the poster included.
     pub people: u8,
-    /// Or: any one of these roles agreeing is enough.
+    /// Or: anyone holding one of these roles agreeing is enough.
     pub or_any_of: Roles,
 }
 
@@ -90,24 +85,30 @@ pub struct ServicePolicy {
 }
 
 impl Default for ServicePolicy {
+    /// Everyone may send and checkpoint; history is shared; a checkpoint
+    /// needs two people. An app sets what it wants instead.
     fn default() -> Self {
         ServicePolicy {
-            may_send: Roles::ALL,
+            may_send: Roles::EVERYONE,
             history: History::Full,
             rotate_every: None,
             checkpoint_every: None,
-            may_checkpoint: Roles::ALL,
-            trust_checkpoint: TrustRule { people: 2, or_any_of: Roles::at_least(Role::Admin) },
+            may_checkpoint: Roles::EVERYONE,
+            trust_checkpoint: TrustRule { people: 2, or_any_of: Roles::NONE },
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
-    /// Everyone not listed is a [`Role::Member`].
-    pub roles: BTreeMap<UserId, Role>,
+    /// What the group calls its roles. [`Role::EVERYONE`] needs no entry.
+    pub names: BTreeMap<Role, String>,
+    /// The roles each member holds besides [`Role::EVERYONE`].
+    pub members: BTreeMap<UserId, Roles>,
     pub may_add: Roles,
     pub may_remove: Roles,
+    /// May have the server drop anyone's stored records (spec §11.1).
+    pub may_moderate: Roles,
     pub may_change_policy: Roles,
     pub services: BTreeMap<ServiceId, ServicePolicy>,
 }
@@ -129,21 +130,33 @@ pub enum Proposal {
     Extensions,
 }
 
+/// The role [`Policy::new`] gives a group's creator.
+pub const OWNER: Role = Role(1);
+
 impl Policy {
-    /// A group `owner` made: they own it, admins and up may add and remove,
-    /// only the owner may change the policy.
+    /// A group `owner` made: one role, `owner`, which they hold and which
+    /// alone may add, remove, moderate and change the policy.
     pub fn new(owner: &str) -> Policy {
+        let only_owner = Roles::of(&[OWNER]);
         Policy {
-            roles: BTreeMap::from([(owner.to_string(), Role::Owner)]),
-            may_add: Roles::at_least(Role::Admin),
-            may_remove: Roles::at_least(Role::Admin),
-            may_change_policy: Roles::of(&[Role::Owner]),
+            names: BTreeMap::from([(OWNER, "owner".to_string())]),
+            members: BTreeMap::from([(owner.to_string(), only_owner)]),
+            may_add: only_owner,
+            may_remove: only_owner,
+            may_moderate: only_owner,
+            may_change_policy: only_owner,
             services: BTreeMap::new(),
         }
     }
 
-    pub fn role_of(&self, user: &str) -> Role {
-        self.roles.get(user).copied().unwrap_or(Role::Member)
+    /// Every role `user` holds, [`Role::EVERYONE`] included.
+    pub fn roles_of(&self, user: &str) -> Roles {
+        self.members.get(user).copied().unwrap_or_default().with(Role::EVERYONE)
+    }
+
+    /// Whether `user` holds any role in `set`.
+    pub fn may(&self, user: &str, set: Roles) -> bool {
+        self.roles_of(user).intersects(set)
     }
 
     pub fn service(&self, id: ServiceId) -> ServicePolicy {
@@ -153,12 +166,11 @@ impl Policy {
     /// Whether this policy allows `change`. Leaving is always allowed:
     /// removing one's own leaf needs no role.
     pub fn check(&self, change: &Change) -> Result<()> {
-        let allowed = |who: &str, roles: Roles| roles.contains(self.role_of(who));
         for (author, p) in &change.proposals {
             let ok = match p {
-                Proposal::Add(_) => allowed(author, self.may_add),
-                Proposal::Remove(target) => target == author || allowed(author, self.may_remove),
-                Proposal::Extensions => allowed(author, self.may_change_policy),
+                Proposal::Add(_) => self.may(author, self.may_add),
+                Proposal::Remove(target) => target == author || self.may(author, self.may_remove),
+                Proposal::Extensions => self.may(author, self.may_change_policy),
             };
             if !ok {
                 return Err(Error::NotAllowed(format!("{author} may not {p:?}")));
@@ -169,40 +181,49 @@ impl Policy {
 
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
-        w.u32(self.roles.len() as u32);
-        for (u, r) in &self.roles {
-            w.str(u).u8(r.code());
+        w.u16(self.names.len() as u16);
+        for (r, name) in &self.names {
+            w.u8(r.0).str(name);
         }
-        w.u8(self.may_add.0).u8(self.may_remove.0).u8(self.may_change_policy.0);
+        w.u32(self.members.len() as u32);
+        for (u, roles) in &self.members {
+            w.str(u).u64(roles.0);
+        }
+        w.u64(self.may_add.0).u64(self.may_remove.0).u64(self.may_moderate.0).u64(self.may_change_policy.0);
         w.u16(self.services.len() as u16);
         for (id, s) in &self.services {
-            w.u16(*id).u8(s.may_send.0);
+            w.u16(*id).u64(s.may_send.0);
             w.u8(match s.history {
                 History::Full => 0,
                 History::None => 1,
             });
             w.u32(s.rotate_every.unwrap_or(0)).u32(s.checkpoint_every.unwrap_or(0));
-            w.u8(s.may_checkpoint.0).u8(s.trust_checkpoint.people).u8(s.trust_checkpoint.or_any_of.0);
+            w.u64(s.may_checkpoint.0).u8(s.trust_checkpoint.people).u64(s.trust_checkpoint.or_any_of.0);
         }
         w.finish()
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Policy> {
         let mut r = Reader::new(bytes, "policy");
-        let roles_mask = |m: u8| if m & !Roles::ALL.0 == 0 { Ok(Roles(m)) } else { Err(Error::Malformed("roles")) };
         let nonzero = |v: u32| (v != 0).then_some(v);
-        let mut roles = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        for _ in 0..r.u16()? {
+            let role = r.u8()?;
+            if role > Role::MAX {
+                return Err(Error::Malformed("role"));
+            }
+            names.insert(Role(role), r.str()?);
+        }
+        let mut members = BTreeMap::new();
         for _ in 0..r.u32()? {
             let u = r.str()?;
-            roles.insert(u, Role::from_code(r.u8()?)?);
+            members.insert(u, Roles(r.u64()?));
         }
-        let may_add = roles_mask(r.u8()?)?;
-        let may_remove = roles_mask(r.u8()?)?;
-        let may_change_policy = roles_mask(r.u8()?)?;
+        let (may_add, may_remove, may_moderate, may_change_policy) = (Roles(r.u64()?), Roles(r.u64()?), Roles(r.u64()?), Roles(r.u64()?));
         let mut services = BTreeMap::new();
         for _ in 0..r.u16()? {
             let id = r.u16()?;
-            let may_send = roles_mask(r.u8()?)?;
+            let may_send = Roles(r.u64()?);
             let history = match r.u8()? {
                 0 => History::Full,
                 1 => History::None,
@@ -213,13 +234,13 @@ impl Policy {
                 history,
                 rotate_every: nonzero(r.u32()?),
                 checkpoint_every: nonzero(r.u32()?),
-                may_checkpoint: roles_mask(r.u8()?)?,
-                trust_checkpoint: TrustRule { people: r.u8()?, or_any_of: roles_mask(r.u8()?)? },
+                may_checkpoint: Roles(r.u64()?),
+                trust_checkpoint: TrustRule { people: r.u8()?, or_any_of: Roles(r.u64()?) },
             };
             services.insert(id, s);
         }
         r.done()?;
-        Ok(Policy { roles, may_add, may_remove, may_change_policy, services })
+        Ok(Policy { names, members, may_add, may_remove, may_moderate, may_change_policy, services })
     }
 }
 
@@ -227,9 +248,14 @@ impl Policy {
 mod tests {
     use super::*;
 
+    const MOD: Role = Role(2);
+
     fn policy() -> Policy {
         let mut p = Policy::new("owner@id");
-        p.roles.insert("admin@id".into(), Role::Admin);
+        p.names.insert(MOD, "moderator".into());
+        p.members.insert("mod@id".into(), Roles::of(&[MOD]));
+        p.may_add = Roles::of(&[OWNER, MOD]);
+        p.may_remove = Roles::of(&[OWNER, MOD]);
         p.services.insert(1, ServicePolicy { history: History::None, checkpoint_every: Some(500), ..Default::default() });
         p
     }
@@ -244,13 +270,24 @@ mod tests {
     }
 
     #[test]
+    fn everyone_holds_everyone_and_roles_add_up() {
+        let p = policy();
+        assert_eq!(p.roles_of("stranger@id"), Roles::EVERYONE);
+        assert!(p.roles_of("mod@id").contains(MOD) && p.roles_of("mod@id").contains(Role::EVERYONE));
+        assert!(p.may("mod@id", Roles::of(&[MOD])));
+        assert!(!p.may("member@id", Roles::of(&[MOD])));
+        assert!(p.may("member@id", Roles::EVERYONE));
+        assert_eq!(Roles::of(&[OWNER, MOD]).iter().collect::<Vec<_>>(), [OWNER, MOD]);
+    }
+
+    #[test]
     fn roles_gate_changes() {
         let p = policy();
-        assert!(p.check(&change("admin@id", Proposal::Add("x@id".into()))).is_ok());
+        assert!(p.check(&change("mod@id", Proposal::Add("x@id".into()))).is_ok());
         assert!(p.check(&change("member@id", Proposal::Add("x@id".into()))).is_err());
-        assert!(p.check(&change("admin@id", Proposal::Remove("member@id".into()))).is_ok());
-        assert!(p.check(&change("member@id", Proposal::Remove("admin@id".into()))).is_err());
-        assert!(p.check(&change("admin@id", Proposal::Extensions)).is_err());
+        assert!(p.check(&change("mod@id", Proposal::Remove("member@id".into()))).is_ok());
+        assert!(p.check(&change("member@id", Proposal::Remove("mod@id".into()))).is_err());
+        assert!(p.check(&change("mod@id", Proposal::Extensions)).is_err());
         assert!(p.check(&change("owner@id", Proposal::Extensions)).is_ok());
     }
 
@@ -263,8 +300,8 @@ mod tests {
     fn every_proposal_is_checked_against_its_author() {
         let p = policy();
         let c = Change {
-            committer: "admin@id".into(),
-            proposals: vec![("admin@id".into(), Proposal::Add("x@id".into())), ("member@id".into(), Proposal::Add("y@id".into()))],
+            committer: "mod@id".into(),
+            proposals: vec![("mod@id".into(), Proposal::Add("x@id".into())), ("member@id".into(), Proposal::Add("y@id".into()))],
         };
         assert!(p.check(&c).is_err());
     }
