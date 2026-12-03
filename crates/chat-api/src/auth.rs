@@ -256,8 +256,11 @@ pub async fn sign_out(user: Auth<Principal>) -> Answer<()> {
 /// End every session of this account, this one included.
 #[server]
 pub async fn sign_out_everywhere(user: Auth<Principal>) -> Answer<()> {
-    use crate::srv::{app, db};
-    app().db.bump_epoch(user.0.user).await.map_err(db)?;
+    use crate::srv::{app, db, me};
+    // Only a session that still stands may revoke the others: a revoked one
+    // must not keep signing the account out.
+    let account = me(&user.0).await?;
+    app().db.bump_epoch(account.id()).await.map_err(db)?;
     let _ = app().sessions.end().await;
     Ok(())
 }

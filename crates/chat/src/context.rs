@@ -5,10 +5,13 @@
 use chat_api::messages::Scope;
 use chat_model::{ChannelKind, Id, Message};
 use icons_lucide::{MESSAGE_SQUARE, PHONE, SEARCH, X};
-use idea_ui::{tone, typography_kind, variant, AvatarSize, Button, Divider, Field, IdeaThemeRef, Spinner, SpinnerSize, Typography};
+use idea_ui::{
+    typography_kind, variant, AvatarSize, Button, Card, CardPadding, Divider, Field, IdeaThemeRef, Spinner, SpinnerSize,
+    Typography,
+};
 use runtime_core::{
-    component, memo, rx, signal, stylesheet, ui, AlignItems, Color, Element, FlexDirection, FontWeight,
-    Position, Shadow, Signal, Tokenized,
+    component, memo, rx, signal, stylesheet, ui, AlignItems, Element, FlexDirection, FontWeight, Position, ScopeAlive,
+    Shadow, Signal,
 };
 
 use crate::bits::{presence_label, stamp, Action, PersonAvatar, RowLabel};
@@ -32,12 +35,12 @@ stylesheet! {
         variant float {
             #[default]
             off(_t) {}
-            on(_t) {
+            on(t) {
                 position: Position::Absolute,
                 right: 0.0,
                 top: 56.0,
                 bottom: 0.0,
-                shadow: Shadow { x: -8.0, y: 0.0, blur: 24.0, color: Tokenized::Literal(Color("rgba(0,0,0,0.12)".into())) },
+                shadow: Shadow { x: -8.0, y: 0.0, blur: 24.0, color: t.effect.shadow() },
             }
         }
     }
@@ -92,6 +95,8 @@ stylesheet! {
 }
 
 stylesheet! {
+    /// A member: name over a status line, which ListItem's one-line label
+    /// has no room for.
     MemberRow<IdeaThemeRef> {
         base(t) {
             flex_direction: FlexDirection::Row,
@@ -308,23 +313,13 @@ stylesheet! {
 }
 
 stylesheet! {
-    Hit<IdeaThemeRef> {
-        base(t) {
-            flex_direction: FlexDirection::Column,
-            gap: 4.0,
+    /// Where a search hit's card sits, and that it can be pressed.
+    Hit<()> {
+        base(_t) {
             margin_left: 10.0,
             margin_right: 10.0,
-            padding_left: 12.0,
-            padding_right: 12.0,
-            padding_top: 10.0,
-            padding_bottom: 10.0,
-            border_radius: 10.0,
-            background: t.color.surface(),
-            border_width: 1.0,
-            border_color: t.color.border(),
             cursor: runtime_core::Cursor::Pointer,
         }
-        state hovered(t) { border_color: t.intent.primary.border() }
     }
 }
 
@@ -350,6 +345,7 @@ fn SearchPanel(#[prop(static)] channel: Id) -> Element {
     let query = ui.search;
     let results: Signal<Option<Vec<Message>>> = signal(None);
     let busy = signal(false);
+    let alive = ScopeAlive::current();
     let run = cb(move || {
         let q = query.peek();
         if q.trim().is_empty() {
@@ -357,7 +353,7 @@ fn SearchPanel(#[prop(static)] channel: Id) -> Element {
             return;
         }
         busy.set(true);
-        runtime_core::spawn_then(chat_api::messages::search(scope, q), move |r| {
+        runtime_core::spawn_then_in(&alive, chat_api::messages::search(scope, q), move |r| {
             busy.set(false);
             match r {
                 Ok(found) => results.set(Some(found)),
@@ -400,7 +396,7 @@ fn SearchPanel(#[prop(static)] channel: Id) -> Element {
 }
 
 #[component]
-fn SearchHit(#[prop(static, default = empty_message())] message: Message) -> Element {
+fn SearchHit(#[prop(required)] message: Message) -> Element {
     let s = store();
     let (who, place, excerpt) = s.peek(|st| {
         let c = st.channels.get(&message.channel);
@@ -429,31 +425,14 @@ fn SearchHit(#[prop(static, default = empty_message())] message: Message) -> Ele
     let at = message.at;
     ui! {
         Tap(on_press = open, label = format!("Message from {who}"), style = style(Hit())) {
-            view(style = HitHead()) {
-                PersonAvatar(user = message.author, size = AvatarSize::Xs, presence = false)
-                Typography(content = who.clone(), kind = typography_kind::Caption, weight = Some(FontWeight::SemiBold))
-                Typography(content = format!("{place} · {}", stamp(at, platform::now_ms())), kind = typography_kind::Caption, muted = true, lines = Some(1))
+            Card(padding = CardPadding::Sm) {
+                view(style = HitHead()) {
+                    PersonAvatar(user = message.author, size = AvatarSize::Xs, presence = false)
+                    Typography(content = who.clone(), kind = typography_kind::Caption, weight = Some(FontWeight::SemiBold))
+                    Typography(content = format!("{place} · {}", stamp(at, platform::now_ms())), kind = typography_kind::Caption, muted = true, lines = Some(1))
+                }
+                Typography(content = excerpt, kind = typography_kind::BodySm)
             }
-            Typography(content = excerpt, kind = typography_kind::BodySm)
         }
-    }
-}
-
-fn empty_message() -> Message {
-    Message {
-        id: Id::nil(),
-        channel: Id::nil(),
-        author: Id::nil(),
-        kind: chat_model::MessageKind::Text,
-        body: String::new(),
-        attachments: vec![],
-        reply_to: None,
-        reactions: vec![],
-        thread: None,
-        mentions: vec![],
-        mentions_everyone: false,
-        mention_roles: vec![],
-        at: 0,
-        edited_at: None,
     }
 }

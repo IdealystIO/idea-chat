@@ -1,6 +1,7 @@
 //! The app's emails: idealyst components rendered to inline-styled HTML (with
-//! a plain-text alternative) by the email backend, then sent through SES — or,
-//! in development, printed to the log.
+//! a plain-text alternative) by the email backend, then sent through the
+//! provider configured at start (SES or SMTP) — or, in development, printed to
+//! the log.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -9,8 +10,7 @@ use std::rc::Rc;
 use chat_api::srv::Mail;
 use idea_ui_mail::{Divider, Heading, Text};
 use runtime_core::{
-    component, external_link, text, ui, Color, Element, FontWeight, IntoElement, Length,
-    Reactive, StyleApplication, StyleRules, StyleSheet, TextAlign, Tokenized,
+    component, ui, Color, Element, FontWeight, Length, StyleApplication, StyleRules, StyleSheet, TextAlign, Tokenized,
 };
 
 /// The accent from the app's theme, so the button matches the app.
@@ -95,12 +95,11 @@ fn BlockButton(label: String, href: String) -> Element {
     box_rules.padding_left = Some(px(20.0));
     box_rules.padding_right = Some(px(20.0));
     radius_all(&mut box_rules, 8.0);
-    external_link(
-        href,
-        vec![text(Reactive::Static(label)).with_style(styled(label_rules)).into_element()],
-    )
-    .with_style(styled(box_rules))
-    .into_element()
+    ui! {
+        link(external = href, style = styled(box_rules)) {
+            text(content = label, style = styled(label_rules))
+        }
+    }
 }
 
 /// How mail leaves the server.

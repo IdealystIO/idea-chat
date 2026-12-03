@@ -1,18 +1,17 @@
 //! The connection indicator in the control bar: a coloured dot and a word for
 //! how the call's link is doing — with a lock when the call is end-to-end
-//! encrypted — and on hover (or a tap, on touch) a card of the numbers behind
+//! encrypted — and on hover (or a long-press, on touch) a card of the numbers behind
 //! it: round trip, estimated latency, bitrates, loss, encryption.
 //!
 //! The page measures; this grades and draws. Platform-free, so the grading is
 //! unit-tested natively.
 
 use icons_lucide::LOCK;
-use idea_ui::{tone, typography_kind, Card, Icon, IdeaThemeRef, Typography};
-use runtime_core::primitives::overlay::BackdropMode;
-use runtime_core::primitives::portal::{AnchorTarget, ElementAlign, ElementSide};
+use idea_ui::{tone, typography_kind, ElementAlign, ElementSide, HoverCard, Icon, IdeaThemeRef, Typography};
+use runtime_core::accessibility::Role;
 use runtime_core::{
-    pressable, rx, signal, stylesheet, switch, ui, AlignItems, Cursor, Element, FlexDirection, JustifyContent, Ref,
-    Signal, StyleApplication, ViewHandle,
+    component, memo, rx, stylesheet, ui, AlignItems, Cursor, Element, FlexDirection, JustifyContent, Signal,
+    StyleApplication,
 };
 
 /// How the link is doing, as the dot's colour.
@@ -76,7 +75,7 @@ pub fn rate(kbps: f64) -> String {
 stylesheet! {
     /// The dot and its word; highlighted under the pointer, like the bar's
     /// buttons.
-    Indicator<IdeaThemeRef> {
+    Face<IdeaThemeRef> {
         base(t) {
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::Center,
@@ -136,73 +135,52 @@ stylesheet! {
     }
 }
 
-/// The indicator, live on `health`.
-pub fn indicator(health: Signal<Health>) -> Element {
-    let open = signal(false);
-    let anchor: Ref<ViewHandle> = Ref::new();
-    let dot: Element = runtime_core::view(Vec::new())
-        .with_style(move || StyleApplication::new(Dot::sheet()).with("quality", health.get().quality.variant()))
-        .into();
-    let label = ui! { Typography(content = rx!(health.get().label), kind = typography_kind::Caption) };
-    let lock = switch(
-        move || health.get().encrypted,
-        |&on: &bool| {
-            if !on {
-                return runtime_core::fragment(Vec::new());
-            }
-            let icon = ui! { Icon(data = LOCK, size = 13.0, tone = Some(tone::Success.into())) };
-            runtime_core::view(vec![icon])
-                .a11y_role(runtime_core::accessibility::Role::Image)
-                .a11y_label("End-to-end encrypted")
-                .into()
-        },
-    );
-    // A tap toggles it, for touch, where there is no hover.
-    let face: Element = pressable(vec![dot, label, lock], move || open.set(!open.get()))
-        .with_style(|| StyleApplication::new(Indicator::sheet()))
-        .into();
-    let trigger: Element = runtime_core::view(vec![face])
-        .bind(anchor.clone())
-        .on_hover(move |entering| open.set(entering))
-        .a11y_label("Connection details")
-        .into();
-    // No backdrop: a hover card must not lay anything over the trigger, or
-    // the pointer leaves it the moment the card opens.
-    let card = switch(
-        move || open.get(),
-        move |&shown: &bool| {
-            if !shown {
-                return runtime_core::fragment(Vec::new());
-            }
-            let rows = switch(
-                move || health.get(),
-                |h: &Health| {
-                    let rows: Vec<Element> = h
-                        .rows
-                        .iter()
-                        .map(|(what, value)| {
-                            ui! {
-                                view(style = || StyleApplication::new(Row::sheet())) {
-                                    Typography(content = what.clone(), kind = typography_kind::Caption, muted = true)
-                                    Typography(content = value.clone(), kind = typography_kind::Caption)
-                                }
+/// The indicator, live on `health`: the dot, its word and the lock, with
+/// the numbers in a hover card (a long-press opens it on touch, focus from
+/// the keyboard).
+#[component]
+pub fn Indicator(#[prop(static)] health: Signal<Health>) -> Element {
+    ui! {
+        HoverCard(
+            content = move || {
+                // Keyed by what each row measures, so a second's refresh
+                // repaints the numbers in place rather than the rows.
+                let names = memo(move || health.get().rows.into_iter().map(|(what, _)| what).collect::<Vec<String>>());
+                ui! {
+                    view(style = || StyleApplication::new(Rows::sheet())) {
+                        for what in names, key = what.clone() {
+                            view(style = || StyleApplication::new(Row::sheet())) {
+                                Typography(content = what.clone(), kind = typography_kind::Caption, muted = true)
+                                Typography(
+                                    content = rx!(health
+                                        .get()
+                                        .rows
+                                        .into_iter()
+                                        .find(|(w, _)| *w == what)
+                                        .map(|(_, value)| value)
+                                        .unwrap_or_default()),
+                                    kind = typography_kind::Caption,
+                                )
                             }
-                        })
-                        .collect();
-                    ui! { view(style = || StyleApplication::new(Rows::sheet())) { rows } }
-                },
-            );
-            let body: Element = ui! { Card() { rows } };
-            runtime_core::anchored_overlay(AnchorTarget::from(anchor.clone()), vec![body])
-                .side(ElementSide::Above)
-                .align(ElementAlign::Start)
-                .offset(8.0)
-                .backdrop(BackdropMode::None)
-                .trap_focus(false)
-                .into()
-        },
-    );
-    runtime_core::fragment(vec![trigger, card])
+                        }
+                    }
+                }
+            },
+            side = ElementSide::Above,
+            align = ElementAlign::Start,
+            offset = 8.0,
+        ) {
+            view(style = || StyleApplication::new(Face::sheet()), a11y_label = "Connection details") {
+                view(style = move || StyleApplication::new(Dot::sheet()).with("quality", health.get().quality.variant())) {}
+                Typography(content = rx!(health.get().label), kind = typography_kind::Caption)
+                if health.get().encrypted {
+                    view(a11y_role = Role::Image, a11y_label = "End-to-end encrypted") {
+                        Icon(data = LOCK, size = 13.0, tone = Some(tone::Success.into()))
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// What a throttling relay is holding back from us, in words; `None` for

@@ -5,19 +5,19 @@
 use std::rc::Rc;
 
 use chat_model::text::{self, Block, Inline};
-use chat_model::{Attachment, CallRecord, Id, Message, MessageKind};
+use chat_model::{Attachment, CallRecord, Id, MessageKind};
 use icons_lucide::{
     ARROW_RIGHT, CORNER_DOWN_RIGHT, DOWNLOAD, FILE, MESSAGES_SQUARE, PENCIL, PHONE, PHONE_MISSED, REPLY, SMILE,
     TRASH_2,
 };
 use idea_ui::{
-    tone, typography_kind, variant, AnchorTarget, AvatarSize, Button, ElementAlign, Field, Icon, IdeaThemeRef, Image, Menu,
-    MenuItem, Typography,
+    tone, typography_kind, variant, AnchorTarget, AvatarSize, Button, Card, Chip, ElementAlign, Field, Icon, IconButton,
+    IdeaThemeRef, Image, Menu, MenuItem, Typography,
 };
 use runtime_core::{
     component, derived, memo, rx, signal, stylesheet, ui, AlignItems, Color, Element, FlexDirection, FlexWrap,
-    FontFamily, FontWeight, JustifyContent, KeyOutcome, Length, Overflow, Position, PressableHandle, Ref, Signal,
-    Tokenized,
+    FontWeight, KeyOutcome, Length, Overflow, Position, PressableHandle, Ref, ScopeAlive,
+    Tokenized, WriteSignal,
 };
 use runtime_core::styled_text::{TextRun, TextRunStyle};
 
@@ -173,20 +173,22 @@ stylesheet! {
 }
 
 stylesheet! {
-    FileCard<IdeaThemeRef> {
-        base(t) {
+    /// Where a file's card sits: no wider than a picture.
+    FileSlot<()> {
+        base(_t) {
+            align_self: runtime_core::AlignSelf::FlexStart,
+            max_width: 360.0,
+            min_width: 0.0,
+        }
+    }
+}
+
+stylesheet! {
+    FileLine<()> {
+        base(_t) {
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::Center,
             gap: 10.0,
-            padding_left: 12.0,
-            padding_right: 8.0,
-            padding_top: 10.0,
-            padding_bottom: 10.0,
-            border_radius: 10.0,
-            border_width: 1.0,
-            border_color: t.color.border(),
-            background: t.color.background(),
-            max_width: 360.0,
             min_width: 0.0,
         }
     }
@@ -204,57 +206,30 @@ stylesheet! {
 }
 
 stylesheet! {
-    Chip<IdeaThemeRef> {
-        base(t) {
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::Center,
-            gap: 6.0,
-            height: 26.0,
-            padding_left: 8.0,
-            padding_right: 8.0,
-            border_radius: 13.0,
-            border_width: 1.0,
-            border_color: t.color.border(),
-            background: t.color.background(),
-            cursor: runtime_core::Cursor::Pointer,
-        }
-        state hovered(t) { border_color: t.color.border_strong() }
-        variant mine {
-            #[default]
-            off(_t) {}
-            on(t) { background: t.intent.primary.soft_bg(), border_color: t.intent.primary.border() }
-        }
-    }
-}
-
-stylesheet! {
-    ThreadChip<IdeaThemeRef> {
-        base(t) {
+    /// Hugs its child at the start of the column (a button that would
+    /// otherwise stretch to the row's width).
+    HugStart<()> {
+        base(_t) {
             align_self: runtime_core::AlignSelf::FlexStart,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::Center,
-            gap: 8.0,
-            padding_left: 10.0,
-            padding_right: 12.0,
-            padding_top: 6.0,
-            padding_bottom: 6.0,
-            border_radius: 8.0,
-            background: t.color.background(),
-            border_width: 1.0,
-            border_color: t.color.border(),
-            cursor: runtime_core::Cursor::Pointer,
         }
-        state hovered(t) { border_color: t.intent.primary.border() }
     }
 }
 
 stylesheet! {
-    /// The actions that float over a message's corner on hover.
-    Tools<IdeaThemeRef> {
-        base(t) {
+    /// Where the hover actions float: over the message's top-right corner.
+    /// The raised surface is an elevated idea-ui `Card`.
+    Tools<()> {
+        base(_t) {
             position: Position::Absolute,
             right: 16.0,
             top: -14.0,
+        }
+    }
+}
+
+stylesheet! {
+    ToolRow<()> {
+        base(_t) {
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::Center,
             gap: 2.0,
@@ -262,11 +237,6 @@ stylesheet! {
             padding_right: 4.0,
             padding_top: 2.0,
             padding_bottom: 2.0,
-            border_radius: 8.0,
-            border_width: 1.0,
-            border_color: t.color.border(),
-            background: t.color.surface(),
-            shadow: runtime_core::Shadow { x: 0.0, y: 4.0, blur: 14.0, color: Tokenized::Literal(Color("rgba(0,0,0,0.10)".into())) },
         }
     }
 }
@@ -457,14 +427,14 @@ pub fn MessageRow(#[prop(static)] channel: Id, #[prop(static)] id: Id, #[prop(st
         let s = s.clone();
         memo(move || s.now() / 60_000)
     };
-    let body = memo(move || msg.get().map(|m| m.body).unwrap_or_default());
+    let body = memo(move || msg.get().map(|m| m.body).filter(|b| !b.is_empty()));
     let edited = memo(move || msg.get().is_some_and(|m| m.edited_at.is_some()));
     let reply = memo(move || msg.get().and_then(|m| m.reply_to));
     let files = memo(move || msg.get().map(|m| m.attachments).unwrap_or_default());
     let reactions = memo(move || msg.get().map(|m| m.reactions).unwrap_or_default());
     let thread = memo(move || msg.get().and_then(|m| m.thread));
     let at = first.at;
-    let row: Element = ui! {
+    ui! {
         view(
             style = Row()
                 .first(if continued { RowFirst::Off } else { RowFirst::On })
@@ -492,16 +462,14 @@ pub fn MessageRow(#[prop(static)] channel: Id, #[prop(static)] id: Id, #[prop(st
                         Typography(content = rx!({ now.get(); stamp(at, platform::now_ms()) }), kind = typography_kind::Caption, muted = true)
                     }
                 }
-                match reply.get() {
-                    Some(r) => { ReplyQuote(channel = channel, reply = r.clone()) }
-                    None => { runtime_core::fragment(Vec::new()) }
+                if let Some(r) = reply.get() {
+                    ReplyQuote(channel = channel, reply = r.clone())
                 }
                 if editing.get() {
-                    EditMessage(id = id, body = body.peek())
+                    EditMessage(id = id, body = body.peek().unwrap_or_default())
                 } else {
-                    match body.get() {
-                        b if b.is_empty() => { runtime_core::fragment(Vec::new()) }
-                        b => { Body(body = b.clone()) }
+                    if let Some(b) = body.get() {
+                        Body(body = b.clone())
                     }
                     if edited.get() {
                         Typography(content = "(edited)".to_string(), kind = typography_kind::Caption, muted = true)
@@ -516,22 +484,22 @@ pub fn MessageRow(#[prop(static)] channel: Id, #[prop(static)] id: Id, #[prop(st
                 }
                 if !reactions.get().is_empty() {
                     view(style = Reactions()) {
+                        // Keyed by emoji, so a kept chip is not rebuilt: it reads
+                        // its own count and whether it's mine from the store.
                         for r in reactions, key = r.emoji.clone() {
-                            ReactionChip(id = id, emoji = r.emoji.clone(), count = r.users.len() as u32, mine = me.is_some_and(|m| r.users.contains(&m)))
+                            ReactionChip(channel = channel, id = id, emoji = r.emoji.clone())
                         }
                     }
                 }
-                match thread.get() {
-                    Some(t) => { ThreadLinkChip(channel = channel, thread = t.id, name = t.name.clone(), count = t.message_count) }
-                    None => { runtime_core::fragment(Vec::new()) }
+                if let Some(t) = thread.get() {
+                    ThreadLinkChip(channel = channel, thread = t.id, name = t.name.clone(), count = t.message_count)
                 }
             }
             if hovered.get() && !editing.get() {
-                RowTools(channel = channel, id = id, author = author, hovered = hovered)
+                RowTools(channel = channel, id = id, author = author, hovered = hovered.write_only())
             }
         }
-    };
-    row
+    }
 }
 
 #[component]
@@ -584,34 +552,60 @@ fn FileView(#[prop(static, default = Attachment {
         };
     }
     ui! {
-        view(style = FileCard()) {
-            Icon(data = FILE, size = 22.0, tone = Some(tone::Primary.into()))
-            view(style = crate::bits::RowLabel()) {
-                Typography(content = file.name.clone(), weight = Some(FontWeight::Medium), lines = Some(1))
-                Typography(content = size(file.size), kind = typography_kind::Caption, muted = true)
-            }
-            link(external = url.clone()) {
-                Icon(data = DOWNLOAD, size = 18.0, tone = Some(tone::Neutral.into()))
+        view(style = FileSlot()) {
+            Card(padding = idea_ui::CardPadding::Sm) {
+                view(style = FileLine()) {
+                    Icon(data = FILE, size = 22.0, tone = Some(tone::Primary.into()))
+                    view(style = crate::bits::RowLabel()) {
+                        Typography(content = file.name.clone(), weight = Some(FontWeight::Medium), lines = Some(1))
+                        Typography(content = size(file.size), kind = typography_kind::Caption, muted = true)
+                    }
+                    link(external = url.clone()) {
+                        Icon(data = DOWNLOAD, size = 18.0, tone = Some(tone::Neutral.into()))
+                    }
+                }
             }
         }
     }
 }
 
+/// One emoji's reactions on a message: how many, and whether one is mine.
+/// Both are read live from the store — the chip's key is the emoji, so it
+/// is kept, not rebuilt, as reactions come and go.
 #[component]
-fn ReactionChip(#[prop(static)] id: Id, #[prop(static)] emoji: String, #[prop(static)] count: u32, #[prop(static)] mine: bool) -> Element {
+fn ReactionChip(#[prop(static)] channel: Id, #[prop(static)] id: Id, #[prop(static)] emoji: String) -> Element {
+    let s = store();
+    let me = s.me();
+    let tally = {
+        let (s, emoji) = (s.clone(), emoji.clone());
+        memo(move || {
+            s.message(channel, id)
+                .and_then(|m| m.reactions.into_iter().find(|r| r.emoji == emoji))
+                .map(|r| (r.users.len(), me.is_some_and(|m| r.users.contains(&m))))
+                .unwrap_or((0, false))
+        })
+    };
+    let alive = ScopeAlive::current();
     let toggle = {
         let emoji = emoji.clone();
-        cb(move || runtime_core::spawn_then(chat_api::messages::react(id, emoji.clone(), !mine), |r| {
-            if let Err(e) = r {
-                idea_ui::push_toast(chat_api::describe(&e), tone::Danger);
-            }
-        }))
+        cb(move || {
+            // Which way to toggle is decided at the press, from the live state.
+            let add = !tally.peek().1;
+            runtime_core::spawn_then_in(&alive, chat_api::messages::react(id, emoji.clone(), add), |r| {
+                if let Err(e) = r {
+                    crate::forms::toast(&e);
+                }
+            })
+        })
     };
     ui! {
-        Tap(on_press = toggle, label = format!("{emoji} {count}"), style = style(Chip().mine(if mine { ChipMine::On } else { ChipMine::Off }))) {
-            text { emoji.clone() }
-            Typography(content = count.to_string(), kind = typography_kind::Caption, weight = Some(FontWeight::SemiBold))
-        }
+        Chip(
+            label = rx!(format!("{emoji} {}", tally.get().0)),
+            selected = rx!(tally.get().1),
+            on_select = Some(toggle),
+            tone = tone::Primary,
+            size = idea_ui::ChipSize::Sm,
+        )
     }
 }
 
@@ -629,18 +623,29 @@ fn ThreadLinkChip(#[prop(static)] channel: Id, #[prop(static)] thread: Id, #[pro
         n => format!("{n} replies"),
     };
     ui! {
-        Tap(on_press = open, label = format!("Open thread {name}"), style = style(ThreadChip())) {
-            Icon(data = MESSAGES_SQUARE, size = 15.0, tone = Some(tone::Primary.into()))
-            Typography(content = name.clone(), kind = typography_kind::BodySm, weight = Some(FontWeight::SemiBold), lines = Some(1))
-            Typography(content = replies, kind = typography_kind::Caption, tone = Some(tone::Primary.into()))
-            Icon(data = ARROW_RIGHT, size = 14.0)
+        view(style = HugStart()) {
+            Button(
+                label = format!("{name} · {replies}"),
+                variant = variant::Outlined,
+                tone = tone::Primary,
+                size = idea_ui::size::Sm,
+                leading_icon = Some(MESSAGES_SQUARE),
+                trailing_icon = Some(ARROW_RIGHT),
+                accessibility_label = Some(format!("Open thread {name}")),
+                on_click = open,
+            )
         }
     }
 }
 
 /// What can be done to a message, floating over its corner.
 #[component]
-fn RowTools(#[prop(static)] channel: Id, #[prop(static)] id: Id, #[prop(static)] author: Id, #[prop(static, default = signal(false))] hovered: Signal<bool>) -> Element {
+fn RowTools(
+    #[prop(static)] channel: Id,
+    #[prop(static)] id: Id,
+    #[prop(static)] author: Id,
+    #[prop(static, default = signal(false).write_only())] hovered: WriteSignal<bool>,
+) -> Element {
     let s = store();
     let ui = s.ui();
     let me = s.me();
@@ -657,12 +662,24 @@ fn RowTools(#[prop(static)] channel: Id, #[prop(static)] id: Id, #[prop(static)]
     let mine = me == Some(author);
     let picker = signal(false);
     let anchor: Ref<PressableHandle> = Ref::new();
-    let react = move |emoji: &'static str| -> Rc<dyn Fn()> {
-        Rc::new(move || {
-            picker.set(false);
-            runtime_core::spawn_then(chat_api::messages::react(id, emoji.to_string(), true), |_| {});
+    // The pick closes the picker (and so rebuilds what the handler sits on):
+    // the reply is anchored to this component, not to the menu row.
+    let alive = ScopeAlive::current();
+    let reactions: Vec<(&'static str, Rc<dyn Fn()>)> = QUICK
+        .iter()
+        .map(|&emoji| {
+            let alive = alive.clone();
+            let on: Rc<dyn Fn()> = Rc::new(move || {
+                picker.set(false);
+                runtime_core::spawn_then_in(&alive, chat_api::messages::react(id, emoji.to_string(), true), |r| {
+                    if let Err(e) = r {
+                        crate::forms::toast(&e);
+                    }
+                });
+            });
+            (emoji, on)
         })
-    };
+        .collect();
     let reply = cb(move || {
         ui.reply.update(|r| {
             let mut r = r.clone();
@@ -673,35 +690,52 @@ fn RowTools(#[prop(static)] channel: Id, #[prop(static)] id: Id, #[prop(static)]
     });
     let thread = cb(move || ui.dialog.set(Some(Dialog::StartThread { channel, from: Some(id) })));
     let edit = cb(move || ui.editing.set(Some(id)));
-    let delete = cb(move || {
-        runtime_core::spawn_then(chat_api::messages::delete(id), |r| {
-            if let Err(e) = r {
-                idea_ui::push_toast(chat_api::describe(&e), tone::Danger);
-            }
+    let delete = {
+        let alive = alive.clone();
+        cb(move || {
+            runtime_core::spawn_then_in(&alive, chat_api::messages::delete(id), |r| {
+                if let Err(e) = r {
+                    crate::forms::toast(&e);
+                }
+            })
         })
-    });
+    };
     ui! {
         view(style = Tools()) {
-            Tap(on_press = cb(move || picker.set(!picker.peek())), label = "Add a reaction".to_string(), bind = Some(anchor)) {
-                Action(icon = SMILE, label = "Add a reaction".to_string(), size = idea_ui::IconButtonSize::Sm)
-            }
-            if can_post {
-                Action(icon = REPLY, label = "Reply".to_string(), size = idea_ui::IconButtonSize::Sm, on_click = reply.clone())
-            }
-            if can_post && in_space && !is_thread {
-                Action(icon = MESSAGES_SQUARE, label = "Start a thread".to_string(), size = idea_ui::IconButtonSize::Sm, on_click = thread.clone())
-            }
-            if mine && can_post {
-                Action(icon = PENCIL, label = "Edit".to_string(), size = idea_ui::IconButtonSize::Sm, on_click = edit.clone())
-            }
-            if can_delete {
-                Action(icon = TRASH_2, label = "Delete".to_string(), size = idea_ui::IconButtonSize::Sm, tone = tone::Danger, on_click = delete.clone())
+            Card(variant = idea_ui::components::card::variant::Elevated, padding = idea_ui::CardPadding::None) {
+                view(style = ToolRow()) {
+                    // The menu's anchor: IconButton binds its own pressable,
+                    // so no wrapper is needed (`Action` takes no bind).
+                    IconButton(
+                        icon = Some(SMILE),
+                        label = Some("Add a reaction".to_string()),
+                        tooltip = Some("Add a reaction".to_string()),
+                        variant = variant::Ghost,
+                        tone = tone::Neutral,
+                        size = idea_ui::IconButtonSize::Sm,
+                        activation = runtime_core::PressActivation::Down,
+                        bind_to = Some(anchor),
+                        on_click = cb(move || picker.set(!picker.peek())),
+                    )
+                    if can_post {
+                        Action(icon = REPLY, label = "Reply".to_string(), size = idea_ui::IconButtonSize::Sm, on_click = reply.clone())
+                    }
+                    if can_post && in_space && !is_thread {
+                        Action(icon = MESSAGES_SQUARE, label = "Start a thread".to_string(), size = idea_ui::IconButtonSize::Sm, on_click = thread.clone())
+                    }
+                    if mine && can_post {
+                        Action(icon = PENCIL, label = "Edit".to_string(), size = idea_ui::IconButtonSize::Sm, on_click = edit.clone())
+                    }
+                    if can_delete {
+                        Action(icon = TRASH_2, label = "Delete".to_string(), size = idea_ui::IconButtonSize::Sm, tone = tone::Danger, on_click = delete.clone())
+                    }
+                }
             }
         }
         if picker.get() {
             Menu(target = Some(AnchorTarget::from(anchor)), on_dismiss = Some(cb(move || { picker.set(false); hovered.set(false); })), align = ElementAlign::End) {
-                for emoji in QUICK.to_vec() {
-                    MenuItem(label = emoji.to_string(), on_select = react(emoji))
+                for (emoji, on) in reactions.clone() {
+                    MenuItem(label = emoji.to_string(), on_select = on)
                 }
             }
         }
@@ -717,12 +751,13 @@ fn EditMessage(#[prop(static)] id: Id, #[prop(static)] body: String) -> Element 
     let shown = text::plain_editable(&body, |u| s.peek(|st| st.users.get(&u).map(|u| u.handle.clone()).unwrap_or_default()), |r| s.peek(|st| st.role_label(r)));
     let draft = signal(shown);
     let busy = signal(false);
+    let alive = ScopeAlive::current();
     let save = cb(move || {
         if busy.peek() {
             return;
         }
         busy.set(true);
-        runtime_core::spawn_then(chat_api::messages::edit(id, draft.peek()), move |r| {
+        runtime_core::spawn_then_in(&alive, chat_api::messages::edit(id, draft.peek()), move |r| {
             busy.set(false);
             match r {
                 Ok(_) => ui.editing.set(None),

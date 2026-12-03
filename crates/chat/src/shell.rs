@@ -165,6 +165,8 @@ pub fn panel_inline() -> bool {
 /// The signed-in app.
 #[component]
 pub fn SignedIn(#[prop(static)] me: Id, #[prop(static)] dark: Signal<bool>) -> Element {
+    // `me` is read by nobody here: it is what the root's `match` is keyed on,
+    // so another account is a fresh session.
     let _ = me;
     let store = Store::new(dark.peek());
     store.provide();
@@ -218,9 +220,8 @@ pub fn SignedIn(#[prop(static)] me: Id, #[prop(static)] dark: Signal<bool>) -> E
     // that does not grow, and everything below it would have no height.
     ui! {
         view(style = SessionRoot()) {
-            match device.get() {
-                Some(d) => { LiveLink(device = *d) }
-                None => { runtime_core::fragment(Vec::new()) }
+            if let Some(d) = device.get() {
+                LiveLink(device = d)
             }
             navigator
             Overlays()

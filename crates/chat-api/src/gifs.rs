@@ -305,10 +305,12 @@ mod body {
 /// is not space-scoped. Rate limit 10/min, keyed by account.
 #[server(tags(limit = "10/min"))]
 pub async fn gif_search(query: String, offset: u32, user: Auth<Principal>) -> Answer<GifPage> {
-    use crate::srv::fail;
+    use crate::srv::{fail, me};
     use crate::ApiError;
 
-    let _ = user;
+    // A session revoked since it started (sign out everywhere, password
+    // change) is turned away here like everywhere else.
+    me(&user.0).await?;
     let query = query.trim().to_string();
     if !query_ok(query.clone()) {
         return Err(fail(ApiError::invalid("query", "That search is too long.")));

@@ -13,8 +13,8 @@
 //!
 //! # Where it lives
 //!
-//! One [`Store`] per signed-in session, provided at the root
-//! ([`Store::provide`]) and fetched anywhere below with [`store()`].
+//! One [`Store`] per signed-in session, made in the signed-in root and
+//! installed there ([`Store::provide`]); fetched anywhere with [`store()`].
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -27,7 +27,7 @@ use chat_model::perms;
 use chat_model::timeline::{Page, Timeline};
 use chat_model::{Id, Message};
 use idea_state::{Cursor, Step};
-use runtime_core::{signal, Signal};
+use runtime_core::{signal, ScopeAlive, Signal};
 
 use crate::platform::now_ms;
 
@@ -151,6 +151,9 @@ struct Inner {
     reads_sent: RefCell<HashMap<Id, Id>>,
     /// A space to open once the live state has it.
     pending_space: std::cell::Cell<Option<Id>>,
+    /// The session's life: replies to the store's own requests land while
+    /// it lasts, whatever view asked.
+    alive: ScopeAlive,
 }
 
 /// The client's state. Cheap to clone.
@@ -164,7 +167,7 @@ thread_local! {
     static CURRENT: RefCell<Option<Store>> = const { RefCell::new(None) };
 }
 
-/// The signed-in session's store. Kept in a thread-local as well as the
+/// The signed-in session's store. Kept in a thread-local rather than the
 /// world's context, because handlers, timers and async continuations run
 /// outside the reactive world, where context injection is not available.
 pub fn store() -> Store {
@@ -172,6 +175,8 @@ pub fn store() -> Store {
 }
 
 impl Store {
+    /// Made in the signed-in root's body: the store's requests are anchored
+    /// to that scope, the session.
     pub fn new(dark: bool) -> Store {
         Store(Rc::new(Inner {
             live: RefCell::new(State::default()),
@@ -201,13 +206,19 @@ impl Store {
             keys: RefCell::new(Vec::new()),
             reads_sent: RefCell::new(HashMap::new()),
             pending_space: std::cell::Cell::new(None),
+            alive: ScopeAlive::current(),
         }))
     }
 
     /// Make this the store everything reads.
     pub fn provide(&self) {
         CURRENT.with(|c| *c.borrow_mut() = Some(self.clone()));
-        runtime_core::provide(self.clone());
+    }
+
+    /// The session's lifetime, for a request whose reply is app-wide work
+    /// (navigating, toasting) and must not die with the control that sent it.
+    pub fn alive(&self) -> &ScopeAlive {
+        &self.0.alive
     }
 
     pub fn ui(&self) -> Ui {
@@ -370,10 +381,9 @@ impl Store {
             self.open_pending();
         }
         // A channel the viewer can no longer see is not worth keeping.
-        if let Event::ChannelRemoved { channel } | Event::SpaceRemoved { space: channel } = event {
+        if let Event::ChannelRemoved { .. } | Event::SpaceRemoved { .. } = event {
             let live = self.0.live.borrow();
             self.0.timelines.borrow_mut().retain(|c, _| live.channels.contains_key(c));
-            let _ = channel;
         }
     }
 
@@ -472,7 +482,9 @@ impl Store {
     fn fetch(&self, channel: Id, window: Window) {
         self.set_loading(channel, true);
         let this = self.clone();
-        runtime_core::spawn_then(chat_api::messages::history(channel, window), move |page| {
+        // Anchored to the session, not to whatever view asked: if that view
+        // went before the reply, the channel would stay "loading" for good.
+        runtime_core::spawn_then_in(&self.0.alive, chat_api::messages::history(channel, window), move |page| {
             this.set_loading(channel, false);
             let Ok(page) = page else { return };
             this.merge(channel, window, page);
@@ -505,7 +517,7 @@ impl Store {
             return;
         }
         self.0.reads_sent.borrow_mut().insert(channel, newest);
-        runtime_core::spawn_then(chat_api::messages::mark_read(channel, newest), |_| {});
+        runtime_core::spawn_then_in(&self.0.alive, chat_api::messages::mark_read(channel, newest), |_| {});
     }
 
     /// Put a message the server just accepted straight into its timeline, so

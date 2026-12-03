@@ -2,38 +2,57 @@
 //! picker for the person you are `@`-mentioning, and the text — Enter sends,
 //! Shift+Enter starts a new line.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use chat_api::files::Purpose;
 use chat_model::{Attachment, Id};
 use icons_lucide::{FILE, PAPERCLIP, SEND_HORIZONTAL, X};
-use idea_ui::{tone, typography_kind, variant, AvatarSize, Icon, IdeaThemeRef, Spinner, SpinnerSize, Typography};
+use idea_ui::{
+    tone, typography_kind, variant, Adornment, AvatarSize, IdeaThemeRef, MenuItem, SelectStyles, Spinner, SpinnerSize,
+    Tag, Typography,
+};
 use runtime_core::{
-    component, memo, rx, signal, stylesheet, ui, AlignItems, Element, FlexDirection, FlexWrap, FontWeight,
-    JustifyContent, KeyOutcome, Position, Signal, TextAreaHandle,
+    component, memo, signal, stylesheet, ui, AlignItems, Element, FlexDirection, FlexWrap, JustifyContent, KeyOutcome,
+    Position, ReadSignal, ScopeAlive, Signal, TextAreaHandle, WriteSignal,
 };
 
 use crate::bits::{Action, PersonAvatar, RowLabel};
 use crate::forms::cb;
-use crate::nav::{style, Tap};
 use crate::platform::now_ms;
 use crate::store::store;
 
 thread_local! {
     /// Each channel's unsent text, kept while you look elsewhere.
     static DRAFTS: RefCell<HashMap<Id, String>> = RefCell::new(HashMap::new());
-    /// The live text box per channel, to focus from elsewhere (Reply).
-    static BOXES: RefCell<HashMap<Id, TextAreaHandle>> = RefCell::new(HashMap::new());
+    /// The live text box per channel, to focus from elsewhere (Reply), with
+    /// the mount it belongs to — an unmount removes only its own entry.
+    static BOXES: RefCell<HashMap<Id, (u64, TextAreaHandle)>> = RefCell::new(HashMap::new());
+    /// Mints composer mounts and pending-upload keys: unique per session.
+    static NEXT: Cell<u64> = const { Cell::new(1) };
+}
+
+fn next_id() -> u64 {
+    NEXT.with(|n| {
+        let v = n.get();
+        n.set(v + 1);
+        v
+    })
 }
 
 /// Put the cursor in a channel's message box.
 pub fn focus(channel: Id) {
     BOXES.with(|b| {
-        if let Some(h) = b.borrow().get(&channel) {
+        if let Some((_, h)) = b.borrow().get(&channel) {
             h.focus();
         }
+    });
+}
+
+fn keep(channel: Id, v: String) {
+    DRAFTS.with(|d| {
+        d.borrow_mut().insert(channel, v);
     });
 }
 
@@ -126,24 +145,6 @@ stylesheet! {
 }
 
 stylesheet! {
-    PendingFile<IdeaThemeRef> {
-        base(t) {
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::Center,
-            gap: 6.0,
-            padding_left: 10.0,
-            padding_right: 4.0,
-            height: 34.0,
-            border_radius: 8.0,
-            background: t.color.surface(),
-            border_width: 1.0,
-            border_color: t.color.border(),
-            max_width: 240.0,
-        }
-    }
-}
-
-stylesheet! {
     Hint<()> {
         base(_t) {
             flex_direction: FlexDirection::Row,
@@ -155,41 +156,13 @@ stylesheet! {
 }
 
 stylesheet! {
-    /// The mention picker, floating over the box.
-    Picker<IdeaThemeRef> {
-        base(t) {
+    /// Where the mention picker floats: over the box, across its width.
+    PickerSlot<()> {
+        base(_t) {
             position: Position::Absolute,
             left: 16.0,
             right: 16.0,
             bottom: 100.0,
-            flex_direction: FlexDirection::Column,
-            padding_top: 6.0,
-            padding_bottom: 6.0,
-            border_radius: 10.0,
-            border_width: 1.0,
-            border_color: t.color.border(),
-            background: t.color.surface(),
-            shadow: runtime_core::Shadow { x: 0.0, y: 8.0, blur: 24.0, color: runtime_core::Tokenized::Literal(runtime_core::Color("rgba(0,0,0,0.12)".into())) },
-        }
-    }
-}
-
-stylesheet! {
-    PickRow<IdeaThemeRef> {
-        base(t) {
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::Center,
-            gap: 8.0,
-            padding_left: 10.0,
-            padding_right: 10.0,
-            height: 36.0,
-            cursor: runtime_core::Cursor::Pointer,
-        }
-        state hovered(t) { background: t.intent.primary.soft_bg() }
-        variant chosen {
-            #[default]
-            off(_t) {}
-            on(t) { background: t.intent.primary.soft_bg() }
         }
     }
 }
@@ -203,11 +176,25 @@ enum Upload {
 }
 
 impl Upload {
+    /// The pending row's key. Every state has its own: a kept key reuses the
+    /// live row without rebuilding it, so a file that failed must not share
+    /// its key with the spinner it was.
     fn key(&self) -> String {
         match self {
-            Upload::Sending { key, .. } | Upload::Failed { key, .. } => format!("u{key}"),
+            Upload::Sending { key, .. } => format!("s{key}"),
+            Upload::Failed { key, .. } => format!("f{key}"),
             Upload::Ready(a) => a.id.to_string(),
         }
+    }
+}
+
+/// A file name cut to fit a pending pill (`Tag` labels don't ellipsize).
+fn short_name(name: &str) -> String {
+    const MAX: usize = 28;
+    if name.chars().count() <= MAX {
+        name.to_string()
+    } else {
+        format!("{}…", name.chars().take(MAX - 1).collect::<String>())
     }
 }
 
@@ -251,12 +238,17 @@ pub fn Composer(#[prop(static)] channel: Id, #[prop(static)] placeholder: String
     });
     let chosen = signal(0usize);
     let handle: Rc<RefCell<Option<TextAreaHandle>>> = Rc::new(RefCell::new(None));
-
-    let keep = move |v: String| {
-        DRAFTS.with(|d| {
-            d.borrow_mut().insert(channel, v);
+    let mount = next_id();
+    runtime_core::on_scope_drop(move || {
+        BOXES.with(|b| {
+            let mut b = b.borrow_mut();
+            if b.get(&channel).is_some_and(|(m, _)| *m == mount) {
+                b.remove(&channel);
+            }
         });
-    };
+    });
+
+    let keep = move |v: String| keep(channel, v);
     let complete: Rc<dyn Fn(String)> = {
         let handle = handle.clone();
         Rc::new(move |h: String| {
@@ -287,22 +279,42 @@ pub fn Composer(#[prop(static)] channel: Id, #[prop(static)] placeholder: String
             }
             let reply = ui.reply.peek().get(&channel).copied();
             sending.set(true);
+            // Clear the box now, not on the reply: switching channel mid-send
+            // unmounts this composer, and the kept draft must not come back.
+            draft.set(String::new());
+            keep(String::new());
             let s = s.clone();
-            runtime_core::spawn_then(chat_api::messages::send(channel, body, reply, ready), move |r| {
-                sending.set(false);
+            // Session-lifetime: the reply still lands (and an error restores
+            // the text) after this composer is gone. Its own signals are
+            // freed with it — writing one would panic — so they are touched
+            // only while it is mounted; the draft map is what a remount reads.
+            crate::forms::session(chat_api::messages::send(channel, body.clone(), reply, ready.clone()), move |r| {
+                let mounted = sending.is_alive();
+                if mounted {
+                    sending.set(false);
+                }
                 match r {
                     Ok(message) => {
                         s.posted(message);
-                        draft.set(String::new());
-                        keep(String::new());
-                        uploads.set(Vec::new());
+                        if mounted {
+                            uploads.update(|u| u.iter().filter(|x| !matches!(x, Upload::Ready(a) if ready.contains(&a.id))).cloned().collect());
+                        }
                         ui.reply.update(|m| {
                             let mut m = m.clone();
                             m.remove(&channel);
                             m
                         });
                     }
-                    Err(e) => crate::forms::toast(&e),
+                    Err(e) => {
+                        // Put the text back unless something new was typed.
+                        if DRAFTS.with(|d| d.borrow().get(&channel).is_none_or(|t| t.is_empty())) {
+                            keep(body.clone());
+                            if mounted {
+                                draft.set(body);
+                            }
+                        }
+                        crate::forms::toast(&e);
+                    }
                 }
             });
         })
@@ -373,23 +385,26 @@ pub fn Composer(#[prop(static)] channel: Id, #[prop(static)] placeholder: String
             .style(Input())
             .a11y(runtime_core::AccessibilityProps { label: Some(placeholder.clone()), ..Default::default() })
             .on_handle(move |h| {
-                BOXES.with(|b| b.borrow_mut().insert(channel, h.clone()));
+                BOXES.with(|b| b.borrow_mut().insert(channel, (mount, h.clone())));
                 *handle.borrow_mut() = Some(h);
             })
             .build()
     };
 
+    let alive = ScopeAlive::current();
     let attach = cb(move || {
-        runtime_core::spawn_then(crate::uploads::pick(false, true), move |files| {
+        let each = alive.clone();
+        runtime_core::spawn_then_in(&alive, crate::uploads::pick(false, true), move |files| {
             for file in files {
-                let key = (now_ms() as u64).wrapping_mul(31).wrapping_add(file.name().len() as u64);
+                // A counter, not the clock: one pick brings several files at once.
+                let key = next_id();
                 let name = file.name().to_string();
                 uploads.update(|u| {
                     let mut u = u.clone();
                     u.push(Upload::Sending { key, name: name.clone() });
                     u
                 });
-                runtime_core::spawn_then(async move { crate::uploads::upload(&file, Purpose::Message).await }, move |r| {
+                runtime_core::spawn_then_in(&each, async move { crate::uploads::upload(&file, Purpose::Message).await }, move |r| {
                     uploads.update(|u| {
                         u.iter()
                             .map(|x| match x {
@@ -429,24 +444,21 @@ pub fn Composer(#[prop(static)] channel: Id, #[prop(static)] placeholder: String
     ui! {
         view(style = Dock()) {
             if !picks.get().is_empty() {
-                MentionPicks(picks = rx!(picks.get()), chosen = chosen, complete = complete.clone())
+                MentionPicks(picks = picks, chosen = chosen.read_only(), complete = complete.clone())
             }
             view(style = BoxShape()) {
-                match replying.get() {
-                    Some(name) => {
-                        view(style = Banner()) {
-                            view(style = RowLabel()) {
-                                Typography(content = format!("Replying to {name}"), kind = typography_kind::Caption, muted = true)
-                            }
-                            Action(icon = X, label = "Cancel reply".to_string(), size = idea_ui::IconButtonSize::Sm, on_click = cb(move || ui.reply.update(|m| { let mut m = m.clone(); m.remove(&channel); m })))
+                if let Some(name) = replying.get() {
+                    view(style = Banner()) {
+                        view(style = RowLabel()) {
+                            Typography(content = format!("Replying to {name}"), kind = typography_kind::Caption, muted = true)
                         }
+                        Action(icon = X, label = "Cancel reply".to_string(), size = idea_ui::IconButtonSize::Sm, on_click = cb(move || ui.reply.update(|m| { let mut m = m.clone(); m.remove(&channel); m })))
                     }
-                    None => { runtime_core::fragment(Vec::new()) }
                 }
                 if !uploads.get().is_empty() {
                     view(style = Pending()) {
                         for u in uploads, key = u.key() {
-                            PendingUpload(upload = u.clone(), uploads = uploads)
+                            PendingUpload(upload = u.clone(), uploads = uploads.write_only())
                         }
                     }
                 }
@@ -457,23 +469,34 @@ pub fn Composer(#[prop(static)] channel: Id, #[prop(static)] placeholder: String
                 }
             }
             view(style = Hint()) {
-                Typography(content = rx!(typing.get()), kind = typography_kind::Caption, muted = true, lines = Some(1))
+                Typography(content = typing, kind = typography_kind::Caption, muted = true, lines = Some(1))
             }
         }
     }
 }
 
+
+/// The people matching what follows `@`, over the box.
+///
+/// Not an idea-ui `Menu`: a Menu lays a full-screen dismiss catcher over the
+/// page and its rows take focus, while this list must leave the caret in the
+/// text area as you type and pick with the arrow keys. Its surface is the
+/// Menu panel's (`SelectStyles::menu`) and its rows are `MenuItem`s.
 #[component]
 fn MentionPicks(
     #[prop(reactive)] picks: Vec<(Id, String, String)>,
-    #[prop(static, default = signal(0))] chosen: Signal<usize>,
+    #[prop(static, default = signal(0).read_only())] chosen: ReadSignal<usize>,
     #[prop(static, default = Rc::new(|_| {}) as Rc<dyn Fn(String)>)] complete: Rc<dyn Fn(String)>,
 ) -> Element {
     let list = memo(move || picks.get().into_iter().enumerate().collect::<Vec<_>>());
     ui! {
-        view(style = Picker()) {
-            for (i, pick) in list, key = pick.2.clone() {
-                MentionPick(user = pick.0, name = pick.1.clone(), handle = pick.2.clone(), index = i, chosen = chosen, complete = complete.clone())
+        view(style = PickerSlot()) {
+            view(style = SelectStyles::menu()) {
+                // The index is in the key: a kept row is not rebuilt, and its
+                // highlight must follow the place the keys pick from.
+                for (i, pick) in list, key = format!("{i}:{}", pick.2) {
+                    MentionPick(user = pick.0, name = pick.1.clone(), handle = pick.2.clone(), index = i, chosen = chosen, complete = complete.clone())
+                }
             }
         }
     }
@@ -485,7 +508,7 @@ fn MentionPick(
     #[prop(static)] name: String,
     #[prop(static)] handle: String,
     #[prop(static)] index: usize,
-    #[prop(static, default = signal(0))] chosen: Signal<usize>,
+    #[prop(static, default = signal(0).read_only())] chosen: ReadSignal<usize>,
     #[prop(static, default = Rc::new(|_| {}) as Rc<dyn Fn(String)>)] complete: Rc<dyn Fn(String)>,
 ) -> Element {
     let pick = {
@@ -493,37 +516,50 @@ fn MentionPick(
         cb(move || complete(handle.clone()))
     };
     ui! {
-        Tap(on_press = pick, label = format!("Mention {name}"), style = style(PickRow().chosen(runtime_core::derived(move || if chosen.get() == index { PickRowChosen::On } else { PickRowChosen::Off })))) {
-            PersonAvatar(user = user, size = AvatarSize::Xs)
-            Typography(content = name.clone(), weight = Some(FontWeight::Medium))
-            Typography(content = format!("@{handle}"), kind = typography_kind::Caption, muted = true)
-        }
+        MenuItem(
+            label = name.clone(),
+            on_select = pick,
+            active = runtime_core::rx!(chosen.get() == index),
+            leading = Some(ui! { PersonAvatar(user = user, size = AvatarSize::Xs) }),
+            trailing = Some(ui! { Typography(content = format!("@{handle}"), kind = typography_kind::Caption, muted = true) }),
+        )
     }
 }
 
 #[component]
 fn PendingUpload(
     #[prop(static, default = Upload::Sending { key: 0, name: String::new() })] upload: Upload,
-    #[prop(static, default = signal(Vec::new()))] uploads: Signal<Vec<Upload>>,
+    #[prop(static, default = signal(Vec::new()).write_only())] uploads: WriteSignal<Vec<Upload>>,
 ) -> Element {
     let key = upload.key();
-    let remove = cb(move || uploads.update(|u| u.iter().filter(|x| x.key() != key).cloned().collect()));
-    let (name, state) = match &upload {
-        Upload::Sending { name, .. } => (name.clone(), 0),
-        Upload::Ready(a) => (a.name.clone(), 1),
-        Upload::Failed { name, why, .. } => (format!("{name} — {why}"), 2),
+    let remove: Rc<dyn Fn()> = cb(move || uploads.update(|u| u.iter().filter(|x| x.key() != key).cloned().collect()));
+    let (label, leading, tone): (String, Adornment, idea_ui::ToneRef) = match &upload {
+        Upload::Sending { name, .. } => {
+            (short_name(name), Adornment::element(|| ui! { Spinner(size = SpinnerSize::Small) }), tone::Neutral.into())
+        }
+        Upload::Ready(a) => (short_name(&a.name), Adornment::Icon(FILE), tone::Primary.into()),
+        Upload::Failed { name, why, .. } => (format!("{} — {why}", short_name(name)), Adornment::Icon(FILE), tone::Danger.into()),
     };
     ui! {
-        view(style = PendingFile()) {
-            if state == 0 {
-                Spinner(size = SpinnerSize::Small)
-            } else {
-                Icon(data = FILE, size = 16.0, tone = Some(if state == 2 { tone::Danger.into() } else { tone::Primary.into() }))
-            }
-            view(style = RowLabel()) {
-                Typography(content = name, kind = typography_kind::Caption, lines = Some(1))
-            }
-            Action(icon = X, label = "Remove".to_string(), size = idea_ui::IconButtonSize::Sm, on_click = remove)
-        }
+        Tag(label = label, leading = leading, tone = tone, variant = variant::Soft, on_remove = Some(remove))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression: a failed upload kept the spinner's key, so its row was
+    /// reused untouched and spun forever.
+    #[test]
+    fn a_failed_upload_does_not_share_the_sending_key() {
+        let sending = Upload::Sending { key: 3, name: "a.png".into() };
+        let failed = Upload::Failed { key: 3, name: "a.png".into(), why: "too big".into() };
+        assert_ne!(sending.key(), failed.key());
+    }
+
+    #[test]
+    fn upload_keys_from_one_pick_are_distinct() {
+        assert_ne!(next_id(), next_id());
     }
 }

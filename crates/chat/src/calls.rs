@@ -7,14 +7,16 @@
 
 use chat_model::{ChannelKind, Id};
 use icons_lucide::{HEADPHONES, HEADPHONE_OFF, MIC, MIC_OFF, PHONE, PHONE_OFF, VIDEO, VOLUME_2};
-use idea_ui::{tone, typography_kind, variant, AvatarSize, Button, IdeaThemeRef, Modal, Typography};
+use idea_ui::{tone, typography_kind, variant, AvatarSize, Button, IdeaThemeRef, Modal, Spacer, Typography};
 use runtime_core::{
     component, memo, rx, signal, stylesheet, ui, AlignItems, Element, FlexDirection, FlexWrap, FontWeight,
-    JustifyContent, Signal,
+    JustifyContent, ScopeAlive, Signal,
 };
 
 use crate::bits::{Action, PersonAvatar, RowLabel};
 use crate::forms::cb;
+use crate::media::Room;
+use crate::nav::Tap;
 use crate::shell::go;
 use crate::store::{store, Place};
 
@@ -35,12 +37,24 @@ fn wants() -> Wants {
     WANTS.with(|w| match w.get() {
         Some(w) => w,
         None => {
-            let w = Wants { muted: signal(false), deafened: signal(false), camera: signal(false), screen: signal(false) };
-            w.muted.set(false);
+            // App-lifetime, so not owned by whichever scope asks first: that
+            // scope unmounting (a sign-out) would free them under us.
+            let w = runtime_core::unscope(|| Wants {
+                muted: signal(false),
+                deafened: signal(false),
+                camera: signal(false),
+                screen: signal(false),
+            });
             WANTS.with(|c| c.set(Some(w)));
             w
         }
     })
+}
+
+/// Make the call state now, while the root builds, so the first touch is
+/// never from a handler (which has no world to create it in).
+pub fn init() {
+    wants();
 }
 
 /// Join a channel's call (leaving any other).
@@ -55,7 +69,7 @@ pub fn join(channel: Id) {
     // replaces it — the server's VoiceJoined usually lands before this
     // reply, the channel view swaps "Join voice" for the room, and the
     // ticket would be dropped unread. A call outlives whatever started it.
-    let alive = runtime_core::ScopeAlive::immortal();
+    let alive = ScopeAlive::immortal();
     runtime_core::spawn_then_in(&alive, chat_api::calls::join_call(channel, device), move |r| match r {
         Ok(ticket) => {
             let w = wants();
@@ -85,7 +99,8 @@ pub fn leave() {
     let w = wants();
     w.camera.set(false);
     w.screen.set(false);
-    runtime_core::spawn_then(chat_api::calls::leave_call(), |_| {});
+    // A call outlives the button that ended it.
+    runtime_core::spawn_then_in(&ScopeAlive::immortal(), chat_api::calls::leave_call(), |_| {});
 }
 
 /// Tell the server what we are sending, and the media layer what to send.
@@ -93,7 +108,7 @@ pub fn leave() {
 /// so a read just after a set still sees the old value.
 fn send_state(m: bool, d: bool, c: bool, sc: bool) {
     crate::media::set(m || d, d, c, sc);
-    runtime_core::spawn_then(chat_api::calls::update_call(m || d, d, c, sc), |_| {});
+    runtime_core::spawn_then_in(&ScopeAlive::immortal(), chat_api::calls::update_call(m || d, d, c, sc), |_| {});
 }
 
 fn sync() {
@@ -140,6 +155,7 @@ stylesheet! {
 }
 
 stylesheet! {
+    /// The "live" dot. idea-ui ships no status dot (`Tag` is a labelled pill).
     Live<IdeaThemeRef> {
         base(t) {
             width: 10.0,
@@ -186,32 +202,26 @@ pub fn CallStrip() -> Element {
     let status = crate::media::status();
     let w = wants();
     ui! {
-        match call.get() {
-            Some((channel, space, place)) => {
-                view(style = Strip()) {
-                    Tap(on_press = { let (channel, space) = (*channel, *space); cb(move || match space { Some(space) => go(Place::Channel { space, channel }), None => go(Place::Direct(channel)) }) }, label = "Go to your call".to_string(), style = crate::nav::style(StripTop())) {
-                        view(style = Live()) {}
-                        view(style = RowLabel()) {
-                            Typography(content = rx!(status.get().label().to_string()), kind = typography_kind::BodySm, weight = Some(FontWeight::SemiBold), tone = Some(tone::Success.into()))
-                            Typography(content = place.clone(), kind = typography_kind::Caption, muted = true, lines = Some(1))
-                        }
-                    }
-                    view(style = Controls()) {
-                        Action(icon = rx!(if w.muted.get() { MIC_OFF } else { MIC }).get(), label = "Mute".to_string(), selected = rx!(w.muted.get()), on_click = toggle(|w| w.muted))
-                        Action(icon = rx!(if w.deafened.get() { HEADPHONE_OFF } else { HEADPHONES }).get(), label = "Deafen".to_string(), selected = rx!(w.deafened.get()), on_click = toggle(|w| w.deafened))
-                        Action(icon = VIDEO, label = "Camera".to_string(), selected = rx!(w.camera.get()), on_click = toggle(|w| w.camera))
-                        view(style = RowLabel()) {}
-                        Action(icon = PHONE_OFF, label = "Leave call".to_string(), tone = tone::Danger, variant = variant::Filled, on_click = cb(leave))
+        if let Some((channel, space, place)) = call.get() {
+            view(style = Strip()) {
+                Tap(on_press = cb(move || match space { Some(space) => go(Place::Channel { space, channel }), None => go(Place::Direct(channel)) }), label = "Go to your call".to_string(), style = crate::nav::style(StripTop())) {
+                    view(style = Live()) {}
+                    view(style = RowLabel()) {
+                        Typography(content = rx!(status.get().label().to_string()), kind = typography_kind::BodySm, weight = Some(FontWeight::SemiBold), tone = Some(tone::Success.into()))
+                        Typography(content = place.clone(), kind = typography_kind::Caption, muted = true, lines = Some(1))
                     }
                 }
+                view(style = Controls()) {
+                    Action(icon = rx!(if w.muted.get() { MIC_OFF } else { MIC }), label = "Mute".to_string(), selected = rx!(w.muted.get()), on_click = toggle(|w| w.muted))
+                    Action(icon = rx!(if w.deafened.get() { HEADPHONE_OFF } else { HEADPHONES }), label = "Deafen".to_string(), selected = rx!(w.deafened.get()), on_click = toggle(|w| w.deafened))
+                    Action(icon = VIDEO, label = "Camera".to_string(), selected = rx!(w.camera.get()), on_click = toggle(|w| w.camera))
+                    Spacer()
+                    Action(icon = PHONE_OFF, label = "Leave call".to_string(), tone = tone::Danger, variant = variant::Filled, on_click = cb(leave))
+                }
             }
-            None => { runtime_core::fragment(Vec::new()) }
         }
     }
 }
-
-use crate::media::Room;
-use crate::nav::Tap;
 
 stylesheet! {
     Stage<IdeaThemeRef> {
@@ -280,7 +290,7 @@ pub fn VoiceStage(#[prop(static)] channel: Id) -> Element {
 }
 
 stylesheet! {
-    RingCard<()> {
+    RingBody<()> {
         base(_t) {
             flex_direction: FlexDirection::Column,
             align_items: AlignItems::Center,
@@ -305,39 +315,46 @@ stylesheet! {
 #[component]
 pub fn Ringing() -> Element {
     let s = store();
-    let ring = {
-        let s = s.clone();
-        memo(move || s.read(|st| st.incoming_ring().map(|r| (r.channel, r.started_by, st.channels.get(&r.channel).map(|c| c.kind)))))
+    let ring = memo(move || s.read(|st| st.incoming_ring().map(|r| (r.channel, r.started_by, st.channels.get(&r.channel).map(|c| c.kind)))));
+    // The ring on show: kept through the modal's exit animation, after the
+    // ring itself has gone.
+    let shown = {
+        let last = std::cell::Cell::new(None);
+        memo(move || {
+            if let Some(r) = ring.get() {
+                last.set(Some(r));
+            }
+            last.get()
+        })
     };
     ui! {
-        match ring.get() {
-            Some((channel, from, kind)) => {
-                Modal(open = true, width = 320.0, dismissable = false, content = {
-                    let (channel, from, kind) = (*channel, *from, *kind);
-                    move || {
-                        let s = store();
-                        let name = s.peek(|st| st.display_name(from));
-                        let what = if kind == Some(ChannelKind::Group) { "is calling the group" } else { "is calling you" };
-                        let answer = cb(move || {
-                            go(Place::Direct(channel));
-                            join(channel);
-                        });
-                        let decline = cb(move || runtime_core::spawn_then(chat_api::calls::decline_call(channel), |_| {}));
-                        ui! {
-                            view(style = RingCard()) {
-                                PersonAvatar(user = from, size = AvatarSize::Xl, presence = false)
-                                Typography(content = name.clone(), kind = typography_kind::H5)
-                                Typography(content = what.to_string(), muted = true)
-                                view(style = RingButtons()) {
-                                    Action(icon = PHONE_OFF, label = "Decline".to_string(), tone = tone::Danger, variant = variant::Filled, size_px = Some(56.0), on_click = decline)
-                                    Action(icon = PHONE, label = "Answer".to_string(), tone = tone::Success, variant = variant::Filled, size_px = Some(56.0), on_click = answer)
-                                }
-                            }
-                        }
-                    }
-                })
+        Modal(open = rx!(ring.get().is_some()), width = 320.0, dismissable = false, content = move || ui! {
+            if let Some((channel, from, kind)) = shown.get() {
+                RingCard(channel = channel, from = from, kind = kind)
             }
-            None => { runtime_core::fragment(Vec::new()) }
+        })
+    }
+}
+
+#[component]
+fn RingCard(#[prop(static)] channel: Id, #[prop(static)] from: Id, #[prop(static)] kind: Option<ChannelKind>) -> Element {
+    let s = store();
+    let name = s.peek(|st| st.display_name(from));
+    let what = if kind == Some(ChannelKind::Group) { "is calling the group" } else { "is calling you" };
+    let answer = cb(move || {
+        go(Place::Direct(channel));
+        join(channel);
+    });
+    let decline = cb(move || runtime_core::spawn_then_in(&ScopeAlive::immortal(), chat_api::calls::decline_call(channel), |_| {}));
+    ui! {
+        view(style = RingBody()) {
+            PersonAvatar(user = from, size = AvatarSize::Xl, presence = false)
+            Typography(content = name, kind = typography_kind::H5)
+            Typography(content = what.to_string(), muted = true)
+            view(style = RingButtons()) {
+                Action(icon = PHONE_OFF, label = "Decline".to_string(), tone = tone::Danger, variant = variant::Filled, size_px = Some(56.0), on_click = decline)
+                Action(icon = PHONE, label = "Answer".to_string(), tone = tone::Success, variant = variant::Filled, size_px = Some(56.0), on_click = answer)
+            }
         }
     }
 }

@@ -113,9 +113,11 @@ pub fn initial_dark() -> bool {
 #[component]
 pub fn App() -> Element {
     let dark = signal(initial_dark());
-    crate::DARK.with(|d| d.set(Some(dark)));
     install_idea_theme_reactive(move || if dark.get() { crate::theme::dark() } else { crate::theme::light() });
     platform::configure_server();
+    // App-lifetime call state, made here so no handler is first to touch it.
+    crate::calls::init();
+    crate::media::init();
 
     let state = signal(Session::Checking);
     SESSION.with(|s| s.set(Some(state)));

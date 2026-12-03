@@ -29,36 +29,20 @@ mod call;
 mod connection;
 mod room;
 
+use connection::Indicator;
 use icons_lucide::{DICES, MIC, MIC_OFF, MONITOR_UP, MONITOR_X, MOON, PHONE_OFF, SETTINGS, SUN, VIDEO, VIDEO_OFF};
 use idea_ui::{
     dark_theme, install_idea_theme_reactive, Adornment, light_theme, tone, typography_kind, variant, Button, Card, Field,
-    IconButton, IconButtonSize, IdeaThemeRef, Modal, SegmentOption, SegmentedControl, Slider, Stack, StackAxis,
-    StackGap, StackJustify, StackPadding, Switch, ToneRef, Tooltip, Typography,
+    IconButton, IconButtonSize, IconButtonVariant, IdeaThemeRef, Modal, SegmentOption, SegmentedControl, Slider, Stack,
+    StackAxis, StackGap, StackJustify, StackPadding, Switch, ToneRef, Typography,
 };
-use runtime_core::accessibility::Role;
+use room::{Room, Tile};
 use runtime_core::primitives::presence::{presence, PresenceAnim, PresenceState};
 use runtime_core::{
-    rx, signal, stylesheet, switch, ui, AlignItems, Color, Easing, Element, FlexDirection, IconData,
+    component, handle, rx, signal, stylesheet, ui, AlignItems, Color, Easing, Element, FlexDirection, IconData,
     JustifyContent, Length, Shadow, Signal, StyleApplication, Tokenized,
 };
 use std::rc::Rc;
-
-/// What the room shows, as data: the tiles in order, and what each has. The
-/// room is rebuilt when this changes — someone joins, a camera or a share
-/// starts or stops, we mute — and not otherwise, so video keeps playing.
-// Built by the web-only frame loop; the native build only sees the type.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-#[derive(Debug, Clone, PartialEq)]
-enum TileKey {
-    /// Someone's screen share.
-    Screen(u32),
-    MyScreen,
-    /// Us: whether our camera is on. Not whether we are muted — the tile
-    /// shows that from the signal itself, so muting rebuilds nothing.
-    Me { camera: bool },
-    /// Someone else: whether their camera is on.
-    Person { id: u32, camera: bool },
-}
 
 stylesheet! {
     /// The window, in the theme's colours — eased, so the dark-mode toggle
@@ -203,50 +187,43 @@ pub fn scene_app() -> Element {
     app()
 }
 
-/// A typed callback for a prop, which `Rc::new` on a bare closure is not.
-fn cb(f: impl Fn() + 'static) -> Rc<dyn Fn()> {
-    Rc::new(f)
-}
-
-/// The same, for a callback that takes a value.
-fn cb1<T>(f: impl Fn(T) + 'static) -> Rc<dyn Fn(T)> {
-    Rc::new(f)
-}
-
-/// A round toolbar button: an idea-ui IconButton with a tooltip saying what
-/// pressing it does. IconButton takes no accessible name, so its wrapper
-/// carries one ("Mute, group" then the button) — which is also what the
-/// browser tests press it by.
-fn tool(label: &str, icon: IconData, tone: ToneRef, variant: idea_ui::IconButtonVariant, on_click: Rc<dyn Fn()>) -> Element {
-    let button = ui! {
+/// A round toolbar button: an idea-ui IconButton named by `label`, which is
+/// also its tooltip — saying what pressing it does — and what the browser
+/// tests press it by.
+#[component]
+fn Tool(
+    #[prop(static)] label: String,
+    #[prop(required)] icon: IconData,
+    tone: ToneRef,
+    variant: IconButtonVariant,
+    #[prop(required)] on_click: Rc<dyn Fn()>,
+) -> Element {
+    ui! {
         IconButton(
-            glyph = String::new(),
             icon = Some(icon),
             tone = tone,
             variant = variant,
             size = IconButtonSize::Lg,
             size_px = Some(46.0),
             on_click = on_click,
+            label = Some(label.clone()),
+            tooltip = Some(label),
         )
-    };
-    let named: Element = runtime_core::view(vec![button]).a11y_role(Role::Group).a11y_label(label).into();
-    ui! { Tooltip(text = label.to_string()) { named } }
+    }
 }
 
 /// The light/dark toggle, showing what pressing it switches to.
-fn theme_toggle(dark: Signal<bool>) -> Element {
-    switch(
-        move || dark.get(),
-        move |&is_dark: &bool| {
-            tool(
-                if is_dark { "Light mode" } else { "Dark mode" },
-                if is_dark { SUN } else { MOON },
-                tone::Neutral.into(),
-                variant::Ghost.into(),
-                cb(move || dark.set(!is_dark)),
-            )
-        },
-    )
+#[component]
+fn ThemeToggle(#[prop(static)] dark: Signal<bool>) -> Element {
+    let to_light = handle(move || dark.set(false));
+    let to_dark = handle(move || dark.set(true));
+    ui! {
+        if dark.get() {
+            Tool(label = "Light mode", icon = SUN, tone = tone::Neutral, variant = variant::Ghost, on_click = to_light.clone())
+        } else {
+            Tool(label = "Dark mode", icon = MOON, tone = tone::Neutral, variant = variant::Ghost, on_click = to_dark.clone())
+        }
+    }
 }
 
 /// What a `call-auth` send code allows, in words.
@@ -358,6 +335,12 @@ pub fn app() -> Element {
 
     #[cfg(target_arch = "wasm32")]
     let active: Rc<std::cell::RefCell<Option<call::Call>>> = Rc::new(std::cell::RefCell::new(None));
+    // The page's own lifetime, for async results that write its state: taken
+    // here, in the build, because the handlers and the frame loop that start
+    // them run with no scope of their own (or a button's, which a press can
+    // rebuild).
+    #[cfg(target_arch = "wasm32")]
+    let alive = runtime_core::ScopeAlive::current();
 
     // Copy the call's counters into signals once a frame, only when they move.
     #[cfg(target_arch = "wasm32")]
@@ -418,7 +401,7 @@ pub fn app() -> Element {
     let screen: Signal<bool> = signal(false);
     let muted: Signal<bool> = signal(false);
     let settings_open: Signal<bool> = signal(false);
-    let tiles: Signal<Vec<TileKey>> = signal(Vec::new());
+    let tiles: Signal<Vec<Tile>> = signal(Vec::new());
     // The tile clicked to fill the main area, by its room key.
     let focus: Signal<Option<String>> = signal(None);
     // Our volume on each remote tile's audio, as slider positions by room
@@ -427,8 +410,6 @@ pub fn app() -> Element {
     let volume_menu: Signal<Option<String>> = signal(None);
     // Tiles we have muted for ourselves; their volumes are kept.
     let silenced: Signal<std::collections::BTreeSet<String>> = signal(Default::default());
-    // Tiles that have faded in; see `room::Controls::entered`.
-    let entered: Signal<std::collections::BTreeSet<String>> = signal(Default::default());
     // Ids heard speaking in the last moment, `room::ME` for us.
     let speaking: Signal<Vec<u32>> = signal(Vec::new());
     let video_counters: Signal<String> = signal(String::new());
@@ -442,7 +423,7 @@ pub fn app() -> Element {
     let _ = conn_note;
     #[cfg(target_arch = "wasm32")]
     {
-        let active = active.clone();
+        let (active, alive) = (active.clone(), alive.clone());
         let pending = Rc::new(std::cell::Cell::new(false));
         // The previous second's counters, for rates and loss: when, link
         // traffic, audio frames received and concealed.
@@ -470,7 +451,8 @@ pub fn app() -> Element {
             };
             if resync {
                 let active = active.clone();
-                runtime_core::driver::spawn_async(async move { call::sync_screen_audio(&active).await });
+                // Touches the call, not the page's state: nothing to come back to.
+                runtime_core::driver::spawn_detached(async move { call::sync_screen_audio(&active).await });
             }
             if v.camera_failed() {
                 camera.set(false);
@@ -495,14 +477,17 @@ pub fn app() -> Element {
                 if let Some((is_camera, on)) = change {
                     pending.set(true);
                     let (pending, v) = (pending.clone(), v.clone());
-                    runtime_core::driver::spawn_async(async move {
-                        let done = if is_camera { v.set_camera(on).await } else { v.set_screen(on).await };
-                        if let Err(e) = done {
-                            if is_camera { camera.set(false) } else { screen.set(false) }
-                            status.set(e);
-                        }
-                        pending.set(false);
-                    });
+                    runtime_core::spawn_then_in(
+                        &alive,
+                        async move { if is_camera { v.set_camera(on).await } else { v.set_screen(on).await } },
+                        move |done| {
+                            if let Err(e) = done {
+                                if is_camera { camera.set(false) } else { screen.set(false) }
+                                status.set(e);
+                            }
+                            pending.set(false);
+                        },
+                    );
                 }
             }
 
@@ -518,16 +503,16 @@ pub fn app() -> Element {
             ids.extend(locked_out.iter().copied());
             ids.sort_unstable();
             ids.dedup();
-            let mut keys: Vec<TileKey> = remotes
+            let mut keys: Vec<Tile> = remotes
                 .iter()
                 .filter(|&&(_, t)| t == call_proto::TRACK_SCREEN)
-                .map(|&(id, _)| TileKey::Screen(id))
+                .map(|&(id, _)| Tile::Screen(id))
                 .collect();
             if v.screen_on() {
-                keys.push(TileKey::MyScreen);
+                keys.push(Tile::MyScreen);
             }
-            keys.push(TileKey::Me { camera: v.camera_on() });
-            keys.extend(ids.iter().map(|&id| TileKey::Person {
+            keys.push(Tile::Me { camera: v.camera_on() });
+            keys.extend(ids.iter().map(|&id| Tile::Person {
                 id,
                 camera: remotes.contains(&(id, call_proto::TRACK_MAIN)),
             }));
@@ -659,7 +644,7 @@ pub fn app() -> Element {
     // straight after, it still answers the value being replaced.
     let reprocess: Rc<dyn Fn(bool, String, bool)> = {
         #[cfg(target_arch = "wasm32")]
-        let active = active.clone();
+        let (active, alive) = (active.clone(), alive.clone());
         Rc::new(move |echo: bool, noise: String, agc: bool| {
             #[cfg(not(target_arch = "wasm32"))]
             let _ = (echo, noise, agc);
@@ -677,8 +662,10 @@ pub fn app() -> Element {
                 if processing.suppression == call::Suppression::Neural {
                     status.set("Starting DeepFilterNet…".to_string());
                 }
-                runtime_core::driver::spawn_async(async move {
-                    match call::reprocess(&active, processing).await {
+                runtime_core::spawn_then_in(
+                    &alive,
+                    async move { call::reprocess(&active, processing).await },
+                    move |done| match done {
                         Ok(()) => status.set(format!(
                             "Live — echo cancellation {}, browser auto gain {}, noise suppression {}",
                             if echo { "on" } else { "off" },
@@ -686,26 +673,26 @@ pub fn app() -> Element {
                             processing.suppression.id(),
                         )),
                         Err(e) => status.set(e),
-                    }
-                });
+                    },
+                );
             }
         })
     };
     let on_echo = {
         let reprocess = reprocess.clone();
-        cb1(move |on: bool| {
+        handle(move |on: bool| {
             echo_cancellation.set(on);
             reprocess(on, suppression.get(), auto_gain.get());
         })
     };
     let on_agc = {
         let reprocess = reprocess.clone();
-        cb1(move |on: bool| {
+        handle(move |on: bool| {
             auto_gain.set(on);
             reprocess(echo_cancellation.get(), suppression.get(), on);
         })
     };
-    let on_noise = cb1(move |id: String| {
+    let on_noise = handle(move |id: String| {
         if id == suppression.get() {
             return;
         }
@@ -739,7 +726,7 @@ pub fn app() -> Element {
     };
     let retune: Rc<dyn Fn(usize, f32)> = {
         #[cfg(target_arch = "wasm32")]
-        let active = active.clone();
+        let (active, alive) = (active.clone(), alive.clone());
         Rc::new(move |which: usize, value: f32| {
             let mut t = tuning();
             t[which] = value;
@@ -750,8 +737,8 @@ pub fn app() -> Element {
                 }
                 let active = active.clone();
                 let model = model_of(t);
-                runtime_core::driver::spawn_async(async move {
-                    if let Err(e) = call::retune(&active, model).await {
+                runtime_core::spawn_then_in(&alive, async move { call::retune(&active, model).await }, move |done| {
+                    if let Err(e) = done {
                         status.set(e);
                     }
                 });
@@ -762,7 +749,7 @@ pub fn app() -> Element {
     };
     let slider = |signal: Signal<f32>, which: usize| -> Rc<dyn Fn(f32)> {
         let retune = retune.clone();
-        cb1(move |v: f32| {
+        handle(move |v: f32| {
             signal.set(v);
             retune(which, v);
         })
@@ -773,7 +760,7 @@ pub fn app() -> Element {
     let on_df = slider(df_thresh, 3);
     let on_post = {
         let retune = retune.clone();
-        cb1(move |on: bool| {
+        handle(move |on: bool| {
             post_filter.set(on);
             retune(4, if on { 1.0 } else { 0.0 });
         })
@@ -785,7 +772,7 @@ pub fn app() -> Element {
     let on_stage = |which: usize| -> Rc<dyn Fn(bool)> {
         #[cfg(target_arch = "wasm32")]
         let active = active.clone();
-        cb1(move |on: bool| {
+        handle(move |on: bool| {
             let mut v = [dehum.get(), declick.get(), level.get(), expand.get()];
             v[which] = on;
             [dehum, declick, level, expand][which].set(on);
@@ -816,7 +803,7 @@ pub fn app() -> Element {
     };
     let on_rate_mode: Rc<dyn Fn(String)> = {
         let apply_rate = apply_rate.clone();
-        cb1(move |id: String| {
+        handle(move |id: String| {
             let auto = id == "auto";
             rate_auto.set(auto);
             apply_rate(auto, manual_audio.get(), manual_video.get());
@@ -824,7 +811,7 @@ pub fn app() -> Element {
     };
     let on_audio_rate: Rc<dyn Fn(f32)> = {
         let apply_rate = apply_rate.clone();
-        cb1(move |v: f32| {
+        handle(move |v: f32| {
             manual_audio.set(v);
             rate_auto.set(false);
             apply_rate(false, v, manual_video.get());
@@ -832,7 +819,7 @@ pub fn app() -> Element {
     };
     let on_video_rate: Rc<dyn Fn(f32)> = {
         let apply_rate = apply_rate.clone();
-        cb1(move |v: f32| {
+        handle(move |v: f32| {
             manual_video.set(v);
             rate_auto.set(false);
             apply_rate(false, manual_audio.get(), v);
@@ -852,7 +839,7 @@ pub fn app() -> Element {
 
     let on_join: Rc<dyn Fn()> = {
         #[cfg(target_arch = "wasm32")]
-        let active = active.clone();
+        let (active, alive) = (active.clone(), alive.clone());
         Rc::new(move || {
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -906,11 +893,15 @@ pub fn app() -> Element {
                     },
                 );
                 let active = active.clone();
-                runtime_core::driver::spawn_async(async move {
+                let rate = rate_mode(rate_auto.get(), manual_audio.get(), manual_video.get());
+                let model = model_of(tuning());
+                // The relay's control messages, as the call hears them — for
+                // as long as it lasts, past this press.
+                let on_control = {
                     let my_id = Rc::new(std::cell::Cell::new(0u32));
                     // Once removed, the link closing after is not the news.
                     let removed = Rc::new(std::cell::Cell::new(false));
-                    let on_control = move |text: String| {
+                    move |text: String| {
                         use call_proto::relay::FromRelay;
                         call::log(&format!("[quic-call] control: {text}"));
                         match FromRelay::parse(&text) {
@@ -968,10 +959,12 @@ pub fn app() -> Element {
                             FromRelay::Throttled(_) => {}
                             _ => status.set(text),
                         }
-                    };
-                    let rate = rate_mode(rate_auto.get(), manual_audio.get(), manual_video.get());
-                    let model = model_of(tuning());
-                    match call::join(&u, &h, access, aec, voice, model, on_control).await {
+                    }
+                };
+                runtime_core::spawn_then_in(
+                    &alive,
+                    async move { call::join(&u, &h, access, aec, voice, model, on_control).await },
+                    move |joined_call| match joined_call {
                         Ok(c) => {
                             *active.borrow_mut() = Some(c);
                             if let Some(call) = active.borrow().as_ref() {
@@ -984,8 +977,8 @@ pub fn app() -> Element {
                             joined.set(false);
                             status.set(e);
                         }
-                    }
-                });
+                    },
+                );
             }
         })
     };
@@ -1111,7 +1104,7 @@ pub fn app() -> Element {
                         }
                     }
                     Stack(axis = StackAxis::Row, justify = StackJustify::End) {
-                        Button(label = "Done".to_string(), on_click = cb(move || settings_open.set(false)))
+                        Button(label = "Done".to_string(), on_click = handle(move || settings_open.set(false)))
                     }
                 }
             }
@@ -1127,17 +1120,18 @@ pub fn app() -> Element {
             let (on_join, open_settings) = (on_join.clone(), open_settings.clone());
             let card = presence(move || {
                 let (on_join, open_settings) = (on_join.clone(), open_settings.clone());
-                let toggle = theme_toggle(dark);
+                let toggle = ui! { ThemeToggle(dark = dark) };
                 // A fresh random key, in place of whatever is typed.
-                let new_key = Adornment::Button(
-                    DICES,
-                    Rc::new(move || {
+                let new_key = Adornment::Button {
+                    icon: DICES,
+                    label: Some("New random key".to_string()),
+                    on_press: Rc::new(move || {
                         #[cfg(target_arch = "wasm32")]
                         if let Some(key) = call::new_key() {
                             e2ee_key.set(key);
                         }
                     }),
-                );
+                };
                 ui! {
                     view(style = || StyleApplication::new(LobbyCard::sheet())) {
                         Card() {
@@ -1155,26 +1149,26 @@ pub fn app() -> Element {
                             Field(
                                 label = Some("Relay URL".to_string()),
                                 value = url,
-                                on_change = cb1(move |v: String| url.set(v)),
+                                on_change = handle(move |v: String| url.set(v)),
                                 placeholder = Some("https://your-server:4433/".to_string()),
                             )
                             Field(
                                 label = Some("Room".to_string()),
                                 value = room_id,
-                                on_change = cb1(move |v: String| room_id.set(v)),
+                                on_change = handle(move |v: String| room_id.set(v)),
                                 placeholder = Some("empty for a relay without rooms".to_string()),
                             )
                             Field(
                                 label = Some("Grant".to_string()),
                                 value = grant,
-                                on_change = cb1(move |v: String| grant.set(v)),
+                                on_change = handle(move |v: String| grant.set(v)),
                                 placeholder = Some("empty for an open relay".to_string()),
                                 help = Some("From whoever runs the room: `call-relay mint` prints one.".to_string()),
                             )
                             Field(
                                 label = Some("End-to-end key".to_string()),
                                 value = e2ee_key,
-                                on_change = cb1(move |v: String| e2ee_key.set(v)),
+                                on_change = handle(move |v: String| e2ee_key.set(v)),
                                 placeholder = Some("empty to not encrypt end to end".to_string()),
                                 help = Some(
                                     "Everyone needs the same key; the relay never sees it. Joining puts it in this \
@@ -1186,7 +1180,7 @@ pub fn app() -> Element {
                             Field(
                                 label = Some("Certificate hash".to_string()),
                                 value = hash,
-                                on_change = cb1(move |v: String| hash.set(v)),
+                                on_change = handle(move |v: String| hash.set(v)),
                                 placeholder = Some("empty for a CA certificate".to_string()),
                                 help = Some("Only for a self-signed relay, which prints a new one each start.".to_string()),
                             )
@@ -1243,141 +1237,83 @@ pub fn app() -> Element {
                     let _ = (parsed, position);
                 })
             };
+            // A tile's video, while it has some. Web-only players.
+            let player: Rc<dyn Fn(&Tile) -> Option<Element>> = {
+                #[cfg(target_arch = "wasm32")]
+                let active = active.clone();
+                Rc::new(move |tile: &Tile| -> Option<Element> {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let slot = active.borrow();
+                        let v = &slot.as_ref()?.video;
+                        match *tile {
+                            Tile::Screen(id) => v.remote(id, call_proto::TRACK_SCREEN).map(|s| call_video::player(s, true)),
+                            Tile::MyScreen => v.local(call_proto::TRACK_SCREEN).map(|s| call_video::player(s, true)),
+                            Tile::Me { .. } => v.local(call_proto::TRACK_MAIN).map(|s| call_video::player(s, false)),
+                            Tile::Person { id, .. } => {
+                                v.remote(id, call_proto::TRACK_MAIN).map(|s| call_video::player(s, false))
+                            }
+                        }
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let _ = tile;
+                        None
+                    }
+                })
+            };
             let ctl = room::Controls {
+                tiles,
                 speaking,
                 focus,
                 volumes,
                 silenced,
                 menu: volume_menu,
+                names,
+                me,
+                muted,
+                mic_off,
+                unreadable,
                 on_volume,
-                entered,
-                last_focus: Rc::default(),
+                player,
             };
-            // Names are in the key: they arrive as people join, which rebuilds
-            // the room anyway.
-            let room = switch(
-                move || (tiles.get(), focus.get(), names.get()),
-                move |(keys, _, names): &(Vec<TileKey>, Option<String>, std::collections::BTreeMap<u32, String>)| {
-                    let name = |id: u32| names.get(&id).cloned().unwrap_or_else(|| format!("#{id}"));
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        let slot = active.borrow();
-                        let Some(v) = slot.as_ref().map(|c| &c.video) else {
-                            return room::room(Vec::new(), &ctl);
-                        };
-                        let me_label = if me.get().is_empty() { "You".to_string() } else { format!("You ({})", me.get()) };
-                        let built = keys
-                            .iter()
-                            .map(|k| match *k {
-                                TileKey::Screen(id) => room::Tile {
-                                    key: format!("screen:{id}"),
-                                    id,
-                                    label: format!("{}'s screen", name(id)),
-                                    video: v.remote(id, call_proto::TRACK_SCREEN).map(|s| call_video::player(s, true)),
-                                    screen: true,
-                                    muted: None,
-                                    unreadable: Some(Rc::new(move || unreadable.get().contains(&id))),
-                                    volume: true,
-                                },
-                                TileKey::MyScreen => room::Tile {
-                                    key: "screen:me".to_string(),
-                                    id: room::ME,
-                                    label: "Your screen".to_string(),
-                                    video: v.local(call_proto::TRACK_SCREEN).map(|s| call_video::player(s, true)),
-                                    screen: true,
-                                    muted: None,
-                                    unreadable: None,
-                                    volume: false,
-                                },
-                                TileKey::Me { camera } => room::Tile {
-                                    key: "me".to_string(),
-                                    id: room::ME,
-                                    label: me_label.clone(),
-                                    video: if camera {
-                                        v.local(call_proto::TRACK_MAIN).map(|s| call_video::player(s, false))
-                                    } else {
-                                        None
-                                    },
-                                    screen: false,
-                                    muted: Some(Rc::new(move || muted.get())),
-                                    unreadable: None,
-                                    volume: false,
-                                },
-                                TileKey::Person { id, camera } => room::Tile {
-                                    key: format!("person:{id}"),
-                                    id,
-                                    label: name(id),
-                                    video: if camera {
-                                        v.remote(id, call_proto::TRACK_MAIN).map(|s| call_video::player(s, false))
-                                    } else {
-                                        None
-                                    },
-                                    screen: false,
-                                    muted: Some(Rc::new(move || mic_off.get().contains(&id))),
-                                    unreadable: Some(Rc::new(move || unreadable.get().contains(&id))),
-                                    volume: true,
-                                },
-                            })
-                            .collect();
-                        room::room(built, &ctl)
-                    }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        let _ = (keys, name(0));
-                        room::room(Vec::new(), &ctl)
-                    }
-                },
-            );
-            // The dock is rebuilt when a toggle flips: four buttons, cheaply,
-            // and nothing in the room with them.
-            let dock = switch(
-                move || (muted.get(), camera.get(), screen.get()),
-                move |&(is_muted, cam_on, sharing): &(bool, bool, bool)| {
-                    let (on_leave, on_mute) = (on_leave.clone(), on_mute.clone());
-                    // Muted is the state worth noticing, so it is red; the camera
-                    // starts off, which is normal here, so off is merely quieter.
-                    // A share in progress is the accent.
-                    let mic = if is_muted {
-                        tool("Unmute", MIC_OFF, tone::Danger.into(), variant::Filled.into(), on_mute)
-                    } else {
-                        tool("Mute", MIC, tone::Neutral.into(), variant::Soft.into(), on_mute)
-                    };
-                    let cam = if cam_on {
-                        tool("Turn camera off", VIDEO, tone::Neutral.into(), variant::Soft.into(), cb(move || camera.set(false)))
-                    } else {
-                        tool("Turn camera on", VIDEO_OFF, tone::Neutral.into(), variant::Ghost.into(), cb(move || camera.set(true)))
-                    };
-                    let share = if sharing {
-                        tool("Stop sharing", MONITOR_X, tone::Primary.into(), variant::Filled.into(), cb(move || screen.set(false)))
-                    } else {
-                        tool("Share screen", MONITOR_UP, tone::Neutral.into(), variant::Soft.into(), cb(move || screen.set(true)))
-                    };
-                    let leave = tool("Leave", PHONE_OFF, tone::Danger.into(), variant::Filled.into(), on_leave);
-                    ui! {
-                        view(style = || StyleApplication::new(Dock::sheet())) {
-                            mic
-                            cam
-                            share
-                            leave
-                        }
-                    }
-                },
-            );
-            let settings_button =
-                tool("Settings", SETTINGS, tone::Neutral.into(), variant::Ghost.into(), open_settings.clone());
-            let toggle = theme_toggle(dark);
-            let indicator = connection::indicator(health);
+            // The dock's buttons each follow their own toggle: one flipping
+            // rebuilds that button alone. Muted is the state worth noticing,
+            // so it is red; the camera starts off, which is normal here, so
+            // off is merely quieter. A share in progress is the accent.
+            let (mute, unmute) = (on_mute.clone(), on_mute);
+            let camera_off = handle(move || camera.set(false));
+            let camera_on = handle(move || camera.set(true));
+            let share_off = handle(move || screen.set(false));
+            let share_on = handle(move || screen.set(true));
             ui! {
                 view(style = || StyleApplication::new(Page::sheet())) {
-                    room
+                    Room(ctl = ctl)
                     view(style = || StyleApplication::new(Bar::sheet())) {
                         view(style = || StyleApplication::new(BarEnd::sheet())) {
-                            indicator
+                            Indicator(health = health)
                         }
-                        dock
+                        view(style = || StyleApplication::new(Dock::sheet())) {
+                            if muted.get() {
+                                Tool(label = "Unmute", icon = MIC_OFF, tone = tone::Danger, variant = variant::Filled, on_click = unmute.clone())
+                            } else {
+                                Tool(label = "Mute", icon = MIC, tone = tone::Neutral, variant = variant::Soft, on_click = mute.clone())
+                            }
+                            if camera.get() {
+                                Tool(label = "Turn camera off", icon = VIDEO, tone = tone::Neutral, variant = variant::Soft, on_click = camera_off.clone())
+                            } else {
+                                Tool(label = "Turn camera on", icon = VIDEO_OFF, tone = tone::Neutral, variant = variant::Ghost, on_click = camera_on.clone())
+                            }
+                            if screen.get() {
+                                Tool(label = "Stop sharing", icon = MONITOR_X, tone = tone::Primary, variant = variant::Filled, on_click = share_off.clone())
+                            } else {
+                                Tool(label = "Share screen", icon = MONITOR_UP, tone = tone::Neutral, variant = variant::Soft, on_click = share_on.clone())
+                            }
+                            Tool(label = "Leave", icon = PHONE_OFF, tone = tone::Danger, variant = variant::Filled, on_click = on_leave)
+                        }
                         view(style = || StyleApplication::new(BarEnd::sheet()).with("side", "end")) {
-                            toggle
-                            settings_button
+                            ThemeToggle(dark = dark)
+                            Tool(label = "Settings", icon = SETTINGS, tone = tone::Neutral, variant = variant::Ghost, on_click = open_settings)
                         }
                     }
                 }
@@ -1385,11 +1321,14 @@ pub fn app() -> Element {
         }
     };
 
-    let body = switch(move || joined.get(), move |&in_call: &bool| if in_call { room_view() } else { join_view() });
     let settings = settings_body.clone();
     ui! {
         view(style = || StyleApplication::new(Shell::sheet())) {
-            body
+            if joined.get() {
+                { room_view() }
+            } else {
+                { join_view() }
+            }
             Modal(
                 open = settings_open,
                 width = 640.0,

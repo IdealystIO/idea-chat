@@ -68,7 +68,15 @@ impl Form {
         self.clear();
         self.busy.set(true);
         let form = *self;
-        runtime_core::spawn_then(request, move |result| {
+        // Not `spawn_then`: that binds to the control pressed, and `busy`
+        // (a Button's `loading`) or the reply's own effects can rebuild it,
+        // dropping the reply unread. The form's own life is what counts:
+        // once the component that made it is gone, its signals are freed
+        // (writing one panics), so the reply is dropped then and only then.
+        runtime_core::spawn_then_in(&runtime_core::ScopeAlive::immortal(), request, move |result| {
+            if !form.busy.is_alive() {
+                return;
+            }
             form.busy.set(false);
             match result {
                 Ok(v) => ok(v),
@@ -118,6 +126,25 @@ pub fn set(s: Signal<String>) -> Rc<dyn Fn(String)> {
 /// Say a request failed, as a toast.
 pub fn toast(e: &Failure) {
     idea_ui::push_toast(chat_api::describe(e), idea_ui::tone::Danger);
+}
+
+/// Run a request whose reply acts on the signed-in session (the store,
+/// navigation, dialogs): it lands however the control that asked is
+/// rebuilt or closed, and is dropped only when the session ends — the
+/// store's signals die with it. A reply that writes a component's own
+/// signals belongs to that component instead: `spawn_then_in` with a
+/// `ScopeAlive::current()` taken in its body.
+pub fn session<T: 'static>(request: impl Future<Output = T> + 'static, then: impl FnOnce(T) + 'static) {
+    runtime_core::spawn_then_in(crate::store::store().alive(), request, then);
+}
+
+/// A request with nothing to do on success: a failure is toasted.
+pub fn fire<T: 'static>(request: impl Future<Output = Answer<T>> + 'static) {
+    session(request, |r| {
+        if let Err(e) = r {
+            toast(&e);
+        }
+    });
 }
 
 /// The monospace family: the platform's own code font.

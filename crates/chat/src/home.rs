@@ -4,13 +4,13 @@
 use chat_model::{Id, Presence, Relation};
 use icons_lucide::{CHECK, MENU, MESSAGE_SQUARE, PHONE, USERS, USER_PLUS, X, BAN};
 use idea_ui::{
-    tone, typography_kind, variant, AvatarSize, Button, Field, Icon, IdeaThemeRef, SegmentOption, SegmentedControl,
-    Typography,
+    tone, typography_kind, variant, AvatarSize, Button, Card, CardPadding, Divider, Field, Icon, IdeaThemeRef,
+    SegmentOption, SegmentedControl, Typography,
 };
 use idea_ui_nav::sidebar_pinned;
 use runtime_core::{
     component, memo, rx, signal, stylesheet, ui, AlignItems, Element, FlexDirection, FlexWrap, FontWeight,
-    JustifyContent, Length, Signal,
+    JustifyContent, Length, ReadSignal, Signal, WriteSignal,
 };
 
 use crate::bits::{presence_label, Action, Empty, PersonAvatar, RowLabel};
@@ -64,14 +64,14 @@ stylesheet! {
 }
 
 stylesheet! {
-    PersonRow<IdeaThemeRef> {
-        base(t) {
+    /// A person: name and @handle over a status line, which ListItem's
+    /// one-line label has no room for.
+    PersonRow<()> {
+        base(_t) {
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::Center,
             gap: 12.0,
             min_height: 60.0,
-            border_bottom_width: 1.0,
-            border_color: t.color.border(),
         }
     }
 }
@@ -103,23 +103,6 @@ stylesheet! {
 }
 
 stylesheet! {
-    ActiveCard<IdeaThemeRef> {
-        base(t) {
-            flex_direction: FlexDirection::Column,
-            gap: 8.0,
-            padding_left: 14.0,
-            padding_right: 14.0,
-            padding_top: 12.0,
-            padding_bottom: 12.0,
-            border_radius: 10.0,
-            background: t.color.surface(),
-            border_width: 1.0,
-            border_color: t.color.border(),
-        }
-    }
-}
-
-stylesheet! {
     InlineRow<()> {
         base(_t) {
             flex_direction: FlexDirection::Row,
@@ -134,9 +117,12 @@ stylesheet! {
 pub fn HomeStage() -> Element {
     let s = store();
     let ui = s.ui();
+    // The saved pref, as a signal so skipping or finishing onboarding hides
+    // it at once.
+    let onboarded = signal(platform::pref("onboarded").is_some());
     let new_here = {
         let s = s.clone();
-        memo(move || s.read(|st| st.spaces.is_empty() && st.relations.is_empty() && st.me.is_some()) && platform::pref("onboarded").is_none())
+        memo(move || !onboarded.get() && s.read(|st| st.spaces.is_empty() && st.relations.is_empty() && st.me.is_some()))
     };
     let filter: Signal<Filter> = signal(Filter::default());
     let wide = memo(move || panel_inline());
@@ -169,9 +155,9 @@ pub fn HomeStage() -> Element {
                     }
                 }
                 if new_here.get() {
-                    Onboarding()
+                    Onboarding(onboarded = onboarded.write_only())
                 } else {
-                    People(filter = filter)
+                    People(filter = filter.read_only())
                 }
             }
             if wide.get() {
@@ -182,7 +168,7 @@ pub fn HomeStage() -> Element {
 }
 
 #[component]
-fn People(#[prop(static, default = signal(Filter::default()))] filter: Signal<Filter>) -> Element {
+fn People(#[prop(required)] filter: ReadSignal<Filter>) -> Element {
     let s = store();
     let ui = s.ui();
     let list = memo(move || {
@@ -222,8 +208,13 @@ fn People(#[prop(static, default = signal(Filter::default()))] filter: Signal<Fi
             scroll_view(style = crate::bits::Fill()) {
                 view(style = List()) {
                     view(style = Count()) { Typography(content = rx!(heading.get()), kind = typography_kind::Overline, muted = true) }
-                    for (user, relation) in list, key = user.to_string() {
-                        PersonLine(user = user, relation = relation)
+                    // Keyed by the relation too: it is passed in, and a kept row
+                    // would not see it change.
+                    for (user, relation) in list, key = format!("{user}/{relation:?}") {
+                        view(style = crate::bits::Col()) {
+                            PersonLine(user = user, relation = relation)
+                            Divider()
+                        }
                     }
                 }
             }
@@ -244,13 +235,10 @@ fn PersonLine(#[prop(static)] user: Id, #[prop(static, default = Relation::Frien
             )
         })
     });
-    let toast = |r: chat_api::Answer<()>| {
-        if let Err(e) = r {
-            idea_ui::push_toast(chat_api::describe(&e), tone::Danger);
-        }
-    };
-    let accept = cb(move || runtime_core::spawn_then(chat_api::people::accept_friend(user), toast));
-    let remove = cb(move || runtime_core::spawn_then(chat_api::people::remove_relation(user), toast));
+    // Session-wide: accepting or removing rebuilds this row, which would
+    // drop a reply anchored to its button.
+    let accept = cb(move || crate::forms::fire(chat_api::people::accept_friend(user)));
+    let remove = cb(move || crate::forms::fire(chat_api::people::remove_relation(user)));
     let message = cb(move || crate::overlays::message_person(user));
     let call = cb(move || crate::overlays::call_person(user));
     let sub = match relation {
@@ -310,13 +298,15 @@ fn ActiveNow() -> Element {
         view(style = ActivePanel()) {
             Typography(content = "Active now".to_string(), weight = Some(FontWeight::SemiBold), kind = typography_kind::BodyLg)
             if active.get().is_empty() {
-                view(style = ActiveCard()) {
+                Card() {
                     Typography(content = "It's quiet for now".to_string(), weight = Some(FontWeight::Medium))
                     Typography(content = "When a friend joins a call, they show up here.".to_string(), kind = typography_kind::BodySm, muted = true)
                 }
             }
-            for (user, place) in active, key = user.to_string() {
-                view(style = ActiveCard()) {
+            // Keyed by where they are too: a kept row doesn't re-render, and
+            // a friend who moves to another call needs the new place shown.
+            for (user, place) in active, key = format!("{user}/{place}") {
+                Card() {
                     view(style = InlineRow()) {
                         PersonAvatar(user = user, size = AvatarSize::Sm)
                         view(style = RowLabel()) {
@@ -360,27 +350,26 @@ stylesheet! {
 }
 
 stylesheet! {
-    Choice<IdeaThemeRef> {
-        base(t) {
+    Choice<()> {
+        base(_t) {
             width: 300.0,
             max_width: Length::pct(100.0),
+        }
+    }
+}
+
+stylesheet! {
+    ChoiceBody<()> {
+        base(_t) {
             flex_direction: FlexDirection::Column,
             gap: 12.0,
-            padding_left: 24.0,
-            padding_right: 24.0,
-            padding_top: 24.0,
-            padding_bottom: 24.0,
-            border_radius: 16.0,
-            background: t.color.surface(),
-            border_width: 1.0,
-            border_color: t.color.border(),
         }
     }
 }
 
 /// Someone new, with no spaces and no friends: join one, or make one.
 #[component]
-fn Onboarding() -> Element {
+fn Onboarding(#[prop(required)] onboarded: WriteSignal<bool>) -> Element {
     let ui = store().ui();
     let code = signal(crate::app::take_entry(|e| matches!(e, crate::app::Entry::Invite(_))).map(|e| match e {
         crate::app::Entry::Invite(c) => c,
@@ -388,16 +377,20 @@ fn Onboarding() -> Element {
     }).unwrap_or_default());
     let name = signal(String::new());
     let (join_form, make_form) = (Form::new(), Form::new());
-    let join = cb(move || join_form.submit(chat_api::spaces::join_space(code.peek()), |space| {
+    let done = move || {
         platform::set_pref("onboarded", "1");
+        onboarded.set(true);
+    };
+    let join = cb(move || join_form.submit(chat_api::spaces::join_space(code.peek()), move |space| {
+        done();
         open_space(space);
     }));
-    let make = cb(move || make_form.submit(chat_api::spaces::create_space(name.peek()), |space| {
-        platform::set_pref("onboarded", "1");
+    let make = cb(move || make_form.submit(chat_api::spaces::create_space(name.peek()), move |space| {
+        done();
         open_space(space);
     }));
     let skip = cb(move || {
-        platform::set_pref("onboarded", "1");
+        done();
         ui.dialog.set(Some(Dialog::AddFriend));
     });
     ui! {
@@ -408,16 +401,24 @@ fn Onboarding() -> Element {
             }
             view(style = Choices()) {
                 view(style = Choice()) {
-                    Typography(content = "Join with an invite".to_string(), kind = typography_kind::H6)
-                    Typography(content = "Paste the link or code someone sent you.".to_string(), kind = typography_kind::BodySm, muted = true)
-                    Field(value = code, on_change = set(code), placeholder = Some("Invite link or code".to_string()), error = rx!(join_form.error("code").or(join_form.general.get())), on_key_down = on_enter(join.clone()), accessibility_label = Some("Invite link or code".to_string()))
-                    Button(label = "Join space".to_string(), on_click = join.clone(), loading = rx!(join_form.busy.get()))
+                    Card(padding = CardPadding::Lg) {
+                        view(style = ChoiceBody()) {
+                            Typography(content = "Join with an invite".to_string(), kind = typography_kind::H6)
+                            Typography(content = "Paste the link or code someone sent you.".to_string(), kind = typography_kind::BodySm, muted = true)
+                            Field(value = code, on_change = set(code), placeholder = Some("Invite link or code".to_string()), error = rx!(join_form.error("code").or(join_form.general.get())), on_key_down = on_enter(join.clone()), accessibility_label = Some("Invite link or code".to_string()))
+                            Button(label = "Join space".to_string(), on_click = join.clone(), loading = rx!(join_form.busy.get()))
+                        }
+                    }
                 }
                 view(style = Choice()) {
-                    Typography(content = "Create a space".to_string(), kind = typography_kind::H6)
-                    Typography(content = "For your friends, your team, your club.".to_string(), kind = typography_kind::BodySm, muted = true)
-                    Field(value = name, on_change = set(name), placeholder = Some("Space name".to_string()), error = rx!(make_form.error("name").or(make_form.general.get())), on_key_down = on_enter(make.clone()), accessibility_label = Some("Space name".to_string()))
-                    Button(label = "Create space".to_string(), variant = variant::Soft, on_click = make.clone(), loading = rx!(make_form.busy.get()))
+                    Card(padding = CardPadding::Lg) {
+                        view(style = ChoiceBody()) {
+                            Typography(content = "Create a space".to_string(), kind = typography_kind::H6)
+                            Typography(content = "For your friends, your team, your club.".to_string(), kind = typography_kind::BodySm, muted = true)
+                            Field(value = name, on_change = set(name), placeholder = Some("Space name".to_string()), error = rx!(make_form.error("name").or(make_form.general.get())), on_key_down = on_enter(make.clone()), accessibility_label = Some("Space name".to_string()))
+                            Button(label = "Create space".to_string(), variant = variant::Soft, on_click = make.clone(), loading = rx!(make_form.busy.get()))
+                        }
+                    }
                 }
             }
             Button(label = "Skip for now — find friends instead".to_string(), variant = variant::Ghost, tone = tone::Neutral, size = idea_ui::size::Sm, on_click = skip)

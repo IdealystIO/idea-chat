@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use chat_model::{Id, Presence};
 use idea_ui::{
-    tone, typography_kind, variant, Avatar, AvatarSize, Badge, Button, Icon, IconButton, IconButtonSize, IdeaThemeRef,
-    IconButtonVariant, ToneRef, Tooltip, Typography,
+    tone, typography_kind, variant, Avatar, AvatarSize, Tag, Button, Icon, IconButton, IconButtonSize, IdeaThemeRef,
+    IconButtonVariant, ToneRef, Typography,
 };
 use runtime_core::{
     component, memo, rx, stylesheet, ui, AlignItems, Element, FlexDirection, IconData, JustifyContent, Position,
@@ -50,7 +50,8 @@ stylesheet! {
 
 stylesheet! {
     /// The presence dot on an avatar's corner, ringed in the plane behind it
-    /// so it reads on any background.
+    /// so it reads on any background. Hand-drawn: idea-ui's `Avatar` has no
+    /// status badge.
     pub PresenceDot<IdeaThemeRef> {
         base(t) {
             position: Position::Absolute,
@@ -75,15 +76,6 @@ stylesheet! {
             small(_t) {}
             large(_t) { width: 16.0, height: 16.0, border_width: 3.0 }
         }
-    }
-}
-
-pub fn presence_key(p: Presence) -> &'static str {
-    match p {
-        Presence::Online => "online",
-        Presence::Idle => "idle",
-        Presence::Busy => "busy",
-        Presence::Offline => "offline",
     }
 }
 
@@ -128,20 +120,20 @@ pub fn PersonAvatar(
             }
             if presence {
                 view(style = PresenceDot()
-                    .presence(runtime_core::derived(move || PresenceDotPresence::from_key(presence_key(shown.get()))))
+                    .presence(runtime_core::derived(move || PresenceDotPresence::from(shown.get())))
                     .size(if large { PresenceDotSize::Large } else { PresenceDotSize::Small }))
             }
         }
     }
 }
 
-impl PresenceDotPresence {
-    fn from_key(k: &str) -> PresenceDotPresence {
-        match k {
-            "idle" => PresenceDotPresence::Idle,
-            "busy" => PresenceDotPresence::Busy,
-            "offline" => PresenceDotPresence::Offline,
-            _ => PresenceDotPresence::Online,
+impl From<Presence> for PresenceDotPresence {
+    fn from(p: Presence) -> Self {
+        match p {
+            Presence::Online => PresenceDotPresence::Online,
+            Presence::Idle => PresenceDotPresence::Idle,
+            Presence::Busy => PresenceDotPresence::Busy,
+            Presence::Offline => PresenceDotPresence::Offline,
         }
     }
 }
@@ -159,7 +151,7 @@ pub fn Count(count: u32) -> Element {
     });
     ui! {
         if count.get() > 0 {
-            Badge(label = rx!(label.get()), tone = tone::Danger, variant = variant::Filled)
+            Tag(label = rx!(label.get()), tone = tone::Danger, variant = variant::Filled)
         }
     }
 }
@@ -168,6 +160,8 @@ pub fn Count(count: u32) -> Element {
 
 stylesheet! {
     /// A row in a navigation list: a channel, a conversation, a person.
+    /// Not idea-ui's `ListItem`: that takes a one-line string label, and these
+    /// rows need a two-line label, unread weight and their own trailing count.
     pub NavRow<IdeaThemeRef> {
         base(t) {
             flex_direction: FlexDirection::Row,
@@ -216,11 +210,11 @@ stylesheet! {
 
 // ---------------------------------------------------------------- actions
 
-/// A round icon button with a name: shown as a tooltip, and given to
-/// assistive tech (IconButton itself takes none, so a wrapper carries it).
+/// A round icon button with a name, shown as a tooltip and given to
+/// assistive tech. `icon` may be live (a mute toggle's mic / mic-off).
 #[component]
 pub fn Action(
-    #[prop(static, default = icons_lucide::CIRCLE)] icon: IconData,
+    #[prop(default = icons_lucide::CIRCLE)] icon: IconData,
     #[prop(static)] label: String,
     #[prop(static, default = Rc::new(|| {}) as Rc<dyn Fn()>)] on_click: Rc<dyn Fn()>,
     #[prop(static, default = ToneRef::from(tone::Neutral))] tone: ToneRef,
@@ -232,19 +226,18 @@ pub fn Action(
     // A chosen toggle reads as a soft wash of the accent, which sits better
     // in a toolbar than idea-ui's filled "selected" button.
     let (base_tone, base_variant, on) = (tone.clone(), variant.clone(), selected.clone());
-    let button = ui! {
+    ui! {
         IconButton(
-            glyph = String::new(),
-            icon = Some(icon),
+            icon = rx!(Some(icon.get())),
             tone = rx!(if selected.get() { ToneRef::from(tone::Primary) } else { base_tone.clone() }),
             variant = rx!(if on.get() { IconButtonVariant::from(variant::Soft) } else { base_variant.clone() }),
             size = size,
             size_px = size_px,
             on_click = on_click,
+            label = Some(label.clone()),
+            tooltip = Some(label),
         )
-    };
-    let named: Element = runtime_core::view(vec![button]).a11y_role(runtime_core::Role::Group).a11y_label(label.clone()).into();
-    ui! { Tooltip(text = label) { named } }
+    }
 }
 
 // ---------------------------------------------------------------- sections
@@ -293,6 +286,8 @@ stylesheet! {
 }
 
 stylesheet! {
+    /// The disc behind an empty state's icon. idea-ui's `Avatar` takes
+    /// initials or an image, not an icon.
     pub EmptyMark<IdeaThemeRef> {
         base(t) {
             width: 56.0,
@@ -435,6 +430,14 @@ mod tests {
         assert_eq!(day_label(now, now), "Today");
         assert_eq!(day_label(now - DAY, now), "Yesterday");
         assert_eq!(day_label(now - 30 * DAY, now), "24 Sep");
+    }
+
+    #[test]
+    fn presence_maps_to_its_dot() {
+        assert!(matches!(PresenceDotPresence::from(Presence::Online), PresenceDotPresence::Online));
+        assert!(matches!(PresenceDotPresence::from(Presence::Idle), PresenceDotPresence::Idle));
+        assert!(matches!(PresenceDotPresence::from(Presence::Busy), PresenceDotPresence::Busy));
+        assert!(matches!(PresenceDotPresence::from(Presence::Offline), PresenceDotPresence::Offline));
     }
 
     #[test]

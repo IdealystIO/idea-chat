@@ -5,9 +5,11 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use chat_model::{CallTicket, Id};
-use icons_lucide::MONITOR_UP;
-use idea_ui::{typography_kind, AvatarSize, IdeaThemeRef, Typography};
-use runtime_core::{component, memo, signal, stylesheet, ui, AlignItems, Element, FlexDirection, FlexWrap, JustifyContent, Signal};
+use idea_ui::{typography_kind, AvatarSize, Card, CardSlotStyles, IdeaThemeRef, Typography};
+use runtime_core::{
+    component, memo, signal, stylesheet, ui, AlignItems, Element, FlexDirection, FlexWrap, JustifyContent, Length, Signal,
+    StyleRules, Tokenized,
+};
 
 use crate::bits::PersonAvatar;
 use crate::store::store;
@@ -37,6 +39,10 @@ impl Status {
     }
 }
 
+// App-lifetime signals, made lazily. Each is made `unscope`d so it is not
+// owned by whichever scope asks first, which would free it on unmount (a
+// sign-out) and leave the handle dangling; [`init`] makes them all while
+// the root builds, so the first touch is never from a handler.
 thread_local! {
     static STATUS: Cell<Option<Signal<Status>>> = const { Cell::new(None) };
     static SPEAKING: Cell<Option<Signal<BTreeSet<Id>>>> = const { Cell::new(None) };
@@ -49,7 +55,7 @@ pub fn rejoining() -> Signal<Option<Id>> {
     REJOINING.with(|s| match s.get() {
         Some(s) => s,
         None => {
-            let sig = signal(None);
+            let sig = runtime_core::unscope(|| signal(None));
             REJOINING.with(|c| c.set(Some(sig)));
             sig
         }
@@ -62,7 +68,7 @@ pub fn speaking() -> Signal<BTreeSet<Id>> {
     SPEAKING.with(|s| match s.get() {
         Some(s) => s,
         None => {
-            let sig = signal(BTreeSet::new());
+            let sig = runtime_core::unscope(|| signal(BTreeSet::new()));
             SPEAKING.with(|c| c.set(Some(sig)));
             sig
         }
@@ -73,11 +79,18 @@ pub fn status() -> Signal<Status> {
     STATUS.with(|s| match s.get() {
         Some(s) => s,
         None => {
-            let sig = signal(Status::Idle);
+            let sig = runtime_core::unscope(|| signal(Status::Idle));
             STATUS.with(|c| c.set(Some(sig)));
             sig
         }
     })
+}
+
+/// Make the call's signals now, while the root builds.
+pub fn init() {
+    status();
+    speaking();
+    rejoining();
 }
 
 /// Get the room key, dial the relay and open the mic.
@@ -635,19 +648,15 @@ stylesheet! {
     }
 }
 
-stylesheet! {
-    Tile<IdeaThemeRef> {
-        base(t) {
-            width: 220.0,
-            height: 140.0,
-            border_radius: 14.0,
-            align_items: AlignItems::Center,
-            justify_content: JustifyContent::Center,
-            gap: 8.0,
-            background: t.color.surface(),
-            border_width: 1.0,
-            border_color: t.color.border(),
-        }
+/// A person's tile in the room: the card's size, and how it centres them.
+/// Layout only — the card's look is idea-ui's.
+fn tile_box() -> StyleRules {
+    StyleRules {
+        width: Some(Tokenized::Literal(Length::Px(220.0))),
+        height: Some(Tokenized::Literal(Length::Px(140.0))),
+        align_items: Some(AlignItems::Center),
+        justify_content: Some(JustifyContent::Center),
+        ..Default::default()
     }
 }
 
@@ -659,11 +668,10 @@ pub fn Room(#[prop(static)] channel: Id) -> Element {
         let s = s.clone();
         memo(move || s.read(|st| st.in_call(channel).iter().map(|v| (v.user, st.display_name(v.user))).collect::<Vec<_>>()))
     };
-    let _ = MONITOR_UP;
     ui! {
         view(style = Grid()) {
             for (user, name) in people, key = user.to_string() {
-                view(style = Tile()) {
+                Card(styles = CardSlotStyles::default().root(tile_box())) {
                     PersonAvatar(user = user, size = AvatarSize::Lg, presence = false, speaking = true)
                     Typography(content = name.clone(), kind = typography_kind::BodySm)
                 }

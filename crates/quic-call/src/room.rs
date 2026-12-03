@@ -23,45 +23,120 @@
 //!   button sits outside the tile's press area, so opening the menu does not
 //!   also focus the tile.
 //!
-//! - **Tiles fade in** when they arrive — someone joins, a share starts — and
-//!   when one is newly focused; a rebuild that only moves tiles (a mute, a
-//!   camera turning on) does not replay it. The speaking ring and the hover
-//!   outline ease rather than snap.
+//! - **Tiles are a keyed list**, by [`Tile::key`]: someone joining or leaving
+//!   mounts or drops their tile alone, and everyone else's video plays on. A
+//!   camera turning on or off rebuilds only that tile's picture; a mute or a
+//!   name arriving repaints in place. Moving between the grid and the side
+//!   column (a focus, or the grid filling up) mounts the tile afresh there.
+//! - **Tiles fade in** whenever they mount: someone joins, a share starts, a
+//!   focus moves them. The speaking ring and the hover outline ease rather
+//!   than snap.
 //!
-//! The grid FITS the space it is given — rows share the height, cells share
-//! a row's width — rather than sizing tiles by width and letting the rows run
-//! past the window; video fills each cell (cameras cropped to it, screens
-//! letterboxed in it). Hand-built rather than idea-ui's `Grid` because that
-//! divides width only, and a call has to fit between its status line and its
+//! The grid FITS the space it is given — every cell is an equal share of the
+//! width AND the height — rather than sizing tiles by width and letting the
+//! rows run past the window; video fills each cell (cameras cropped to it,
+//! screens letterboxed in it). A wrapping row of percentage-sized slots rather
+//! than idea-ui's `Grid`, because that divides width only (its rows size to
+//! their content), and a call has to fit between its status line and its
 //! control bar. The side column keeps 16:9 tiles and scrolls.
 //!
 //! Platform-free: the tiles' video players are built by the caller (they are
-//! web-only) and handed in, so the layout itself — and its arithmetic — is
-//! testable natively.
+//! web-only) through [`Controls::player`], so the layout itself — and its
+//! arithmetic — is testable natively.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use icons_lucide::{ELLIPSIS_VERTICAL, MAXIMIZE_2, MIC_OFF, MINIMIZE_2, SHIELD_ALERT, VOLUME_2, VOLUME_X};
 use idea_ui::{
-    tone, typography_kind, variant, Avatar, AvatarSize, ToneRef, ControlSize, ElementAlign, Icon, IconButton,
-    IconButtonSize, IdeaThemeRef, Menu, MenuItem, MenuLabel, MenuSeparator, Slider, Tooltip, Typography,
+    tone, typography_kind, variant, AnchorTarget, Avatar, AvatarSize, ControlSize, ElementAlign, Icon, IconButton,
+    IconButtonSize, IdeaThemeRef, Menu, MenuItem, MenuLabel, MenuSeparator, Slider, ToneRef, Tooltip, Typography,
 };
 use runtime_core::accessibility::Role;
-use runtime_core::primitives::portal::AnchorTarget;
 use runtime_core::{
-    pressable, rx, stylesheet, switch, ui, AlignItems, Cursor, Element, FlexDirection, JustifyContent, Length,
-    Overflow, Position, Ref, Signal, StyleApplication, Transform, ViewHandle,
+    component, handle, memo, pressable, rx, signal, stylesheet, ui, AlignItems, Cursor, Element, FlexDirection,
+    FlexWrap, JustifyContent, Length, Overflow, Position, PressableHandle, Ref, Signal, StyleApplication, Transform,
 };
 
 /// The most a volume slider goes to: 200%, which `voice_dsp::taper` makes
 /// 4× — `voice_dsp::MAX_GAIN`, +12 dB. Hearth's range too.
 pub const VOLUME_MAX: f32 = 2.0;
 
-/// Everything the room reads and writes besides its tiles.
+/// One tile, as data: who or what it shows, and whether there is video. The
+/// room keys its tiles by [`Tile::key`], which leaves `camera` out, so a
+/// camera turning on changes the tile's picture and not the tile.
+// Built by the web-only frame loop; the native build only sees the type.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tile {
+    /// Someone's screen share.
+    Screen(u32),
+    MyScreen,
+    /// Us: whether our camera is on. Not whether we are muted — the tile
+    /// shows that from the signal itself, so muting rebuilds nothing.
+    Me { camera: bool },
+    /// Someone else: whether their camera is on.
+    Person { id: u32, camera: bool },
+}
+
+impl Tile {
+    /// Stable across camera and mute changes — what focus, volumes and the
+    /// list's reconciliation remember. "person:N" or "screen:N" for someone
+    /// else: that person's voice, or their screen's audio.
+    pub fn key(&self) -> String {
+        match self {
+            Tile::Screen(id) => format!("screen:{id}"),
+            Tile::MyScreen => "screen:me".to_string(),
+            Tile::Me { .. } => "me".to_string(),
+            Tile::Person { id, .. } => format!("person:{id}"),
+        }
+    }
+
+    /// The person, for the speaking ring and the avatar's colour. [`ME`] for us.
+    pub fn id(&self) -> u32 {
+        match *self {
+            Tile::Screen(id) | Tile::Person { id, .. } => id,
+            Tile::MyScreen | Tile::Me { .. } => ME,
+        }
+    }
+
+    pub fn screen(&self) -> bool {
+        matches!(self, Tile::Screen(_) | Tile::MyScreen)
+    }
+
+    /// Whether it plays video: a share always, a person while their camera is on.
+    pub fn video(&self) -> bool {
+        match *self {
+            Tile::Screen(_) | Tile::MyScreen => true,
+            Tile::Me { camera } | Tile::Person { camera, .. } => camera,
+        }
+    }
+
+    /// Someone else's — which is what has a menu (focus, volume, mute), and
+    /// what can fail to open with our end-to-end key.
+    pub fn remote(&self) -> bool {
+        matches!(self, Tile::Screen(_) | Tile::Person { .. })
+    }
+
+    /// What the tile says on its name pill, from everyone's names (by relay
+    /// number) and ours.
+    pub fn label(&self, names: &BTreeMap<u32, String>, me: &str) -> String {
+        let name = |id: u32| names.get(&id).cloned().unwrap_or_else(|| format!("#{id}"));
+        match *self {
+            Tile::Screen(id) => format!("{}'s screen", name(id)),
+            Tile::MyScreen => "Your screen".to_string(),
+            Tile::Me { .. } if me.is_empty() => "You".to_string(),
+            Tile::Me { .. } => format!("You ({me})"),
+            Tile::Person { id, .. } => name(id),
+        }
+    }
+}
+
+/// Everything the room reads and writes.
 #[derive(Clone)]
 pub struct Controls {
+    /// The tiles, in display order.
+    pub tiles: Signal<Vec<Tile>>,
     /// Ids heard speaking now, [`ME`] for us.
     pub speaking: Signal<Vec<u32>>,
     /// The focused tile's key, if any.
@@ -72,15 +147,20 @@ pub struct Controls {
     pub silenced: Signal<BTreeSet<String>>,
     /// The tile whose menu is open.
     pub menu: Signal<Option<String>>,
+    /// Everyone's name by relay number, and ours.
+    pub names: Signal<BTreeMap<u32, String>>,
+    pub me: Signal<String>,
+    /// Whether our mic is muted, and who else has theirs off.
+    pub muted: Signal<bool>,
+    pub mic_off: Signal<BTreeSet<u32>>,
+    /// Relay numbers whose media does not open with our end-to-end key.
+    pub unreadable: Signal<BTreeSet<u32>>,
     /// Called with a tile key and the slider position to play it at: its
     /// volume, or 0 while it is muted.
     pub on_volume: Rc<dyn Fn(String, f32)>,
-    /// Tiles that have finished fading in, by key. A tile not in here when
-    /// the room is built is new, and fades in.
-    pub entered: Signal<BTreeSet<String>>,
-    /// The focus the room was last built with, so a newly focused tile fades
-    /// in too and a rebuild for anything else leaves it alone.
-    pub last_focus: Rc<RefCell<Option<String>>>,
+    /// A playing video for a tile whose [`Tile::video`] is on, or `None`
+    /// (then it shows its avatar). Web-only players, so handed in.
+    pub player: Rc<dyn Fn(&Tile) -> Option<Element>>,
 }
 
 /// The most tiles the grid holds before the rest go to the side column. Nine
@@ -114,31 +194,25 @@ pub fn split(tiles: usize) -> (usize, u32) {
     (grid, columns)
 }
 
-/// One tile's worth of what to show.
-pub struct Tile {
-    /// Stable across camera and mute changes — what focus remembers.
-    pub key: String,
-    /// The person, for the speaking ring and the avatar's colour. [`ME`] for us.
-    pub id: u32,
-    pub label: String,
-    /// A playing video, or `None` for an avatar card.
-    pub video: Option<Element>,
-    pub screen: bool,
-    /// Whether their mic is muted: read live, so a mute redraws the mark and
-    /// not the tile (whose video would restart). `None` for tiles with no mic
-    /// of their own — screens.
-    pub muted: Option<Rc<dyn Fn() -> bool>>,
-    /// Whether their media fails to open with our end-to-end key — a
-    /// different key, or none — read live like `muted`. `None` where it
-    /// cannot happen.
-    pub unreadable: Option<Rc<dyn Fn() -> bool>>,
-    /// Whether the tile has a menu (focus, volume, mute) — everyone's but our
-    /// own.
-    pub volume: bool,
+/// The grid's shape for `count` tiles: columns and rows, each 1 to 3.
+pub fn shape(count: usize) -> (u32, u32) {
+    let (grid, columns) = split(count);
+    let rows = (grid as u32).div_ceil(columns).max(1);
+    (columns, rows)
+}
+
+/// The main area and the side column, as tiles, from all of them and the
+/// focus.
+fn placed(tiles: &[Tile], focus: Option<&str>) -> (Vec<Tile>, Vec<Tile>) {
+    let keys: Vec<String> = tiles.iter().map(Tile::key).collect();
+    let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let (main, side) = arrange(&refs, focus);
+    let pick = |at: Vec<usize>| at.into_iter().map(|i| tiles[i].clone()).collect();
+    (pick(main), pick(side))
 }
 
 stylesheet! {
-    pub Room<()> {
+    pub RoomStyle<()> {
         base(_t) {
             flex_direction: FlexDirection::Row,
             flex_grow: 1.0,
@@ -149,38 +223,54 @@ stylesheet! {
 }
 
 stylesheet! {
+    /// The grid: a wrapping row of equal slots. Pulled out by half a gap on
+    /// every side, because each tile sits half a gap inside its slot.
     pub Main<()> {
         base(_t) {
             flex_grow: 1.0,
             flex_basis: 0.0,
             min_width: 0.0,
             min_height: 0.0,
-            flex_direction: FlexDirection::Column,
-            gap: 12.0,
-        }
-    }
-}
-
-stylesheet! {
-    /// A grid row: an equal share of the height.
-    pub Row<()> {
-        base(_t) {
-            flex_grow: 1.0,
-            flex_basis: 0.0,
-            min_height: 0.0,
             flex_direction: FlexDirection::Row,
-            gap: 12.0,
+            flex_wrap: FlexWrap::Wrap,
+            margin_left: -HALF_GAP,
+            margin_right: -HALF_GAP,
+            margin_top: -HALF_GAP,
+            margin_bottom: -HALF_GAP,
         }
     }
 }
 
+/// Half the space between grid tiles.
+const HALF_GAP: f32 = 6.0;
+
 stylesheet! {
-    /// Pads a short last row, so its tiles keep the others' width.
-    pub Filler<()> {
+    /// One grid cell: an equal share of the width and of the height, for the
+    /// grid's shape. The tile inside is inset by half a gap.
+    pub Slot<()> {
         base(_t) {
-            flex_grow: 1.0,
-            flex_basis: 0.0,
+            position: Position::Relative,
         }
+        variant columns {
+            #[default]
+            one(_t) { width: Length::pct(100.0) }
+            two(_t) { width: Length::pct(50.0) }
+            three(_t) { width: Length::pct(100.0 / 3.0) }
+        }
+        variant rows {
+            #[default]
+            one(_t) { height: Length::pct(100.0) }
+            two(_t) { height: Length::pct(50.0) }
+            three(_t) { height: Length::pct(100.0 / 3.0) }
+        }
+    }
+}
+
+fn count_variant(n: u32) -> &'static str {
+    match n {
+        0 | 1 => "one",
+        2 => "two",
+        _ => "three",
     }
 }
 
@@ -226,11 +316,17 @@ stylesheet! {
             on(_t) {}
             off(_t) { opacity: 0.0, transform: vec![Transform::Scale(0.94)] }
         }
-        // In the grid a tile takes its share of the row; in the side column
-        // it keeps a 16:9 shape at the column's width.
+        // In the grid a tile fills its slot; in the side column it keeps a
+        // 16:9 shape at the column's width.
         variant place {
             #[default]
-            grid(_t) { flex_grow: 1.0, flex_basis: 0.0, min_width: 0.0, height: Length::pct(100.0) }
+            grid(_t) {
+                position: Position::Absolute,
+                left: HALF_GAP,
+                top: HALF_GAP,
+                right: HALF_GAP,
+                bottom: HALF_GAP,
+            }
             side(_t) { width: Length::pct(100.0), aspect_ratio: 16.0 / 9.0, flex_shrink: 0.0 }
         }
         transitions {
@@ -338,15 +434,22 @@ fn apply(ctl: &Controls, key: &str, position: f32, muted: bool) {
     (ctl.on_volume)(key.to_string(), if muted { 0.0 } else { position });
 }
 
-/// One tile's menu, anchored to its corner button.
-fn tile_menu(key: String, label: String, anchor: Ref<ViewHandle>, ctl: &Controls) -> Element {
+/// One tile's menu, anchored to its corner button: focus, our volume on it,
+/// and mute it for us.
+#[component]
+fn TileMenu(
+    #[prop(static)] key: String,
+    #[prop(static)] label: String,
+    #[prop(required)] anchor: Ref<PressableHandle>,
+    #[prop(required)] ctl: Controls,
+) -> Element {
     let (volumes, menu, focus, silenced) = (ctl.volumes, ctl.menu, ctl.focus, ctl.silenced);
     let focused = focus.peek().as_deref() == Some(key.as_str());
     let (k_value, k_readout, k_change, k_focus, k_mute) = (key.clone(), key.clone(), key.clone(), key.clone(), key.clone());
     let (k_heading, k_icon, k_item) = (key.clone(), key.clone(), key);
-    let on_change: Rc<dyn Fn(f32)> = {
+    let on_change = {
         let ctl = ctl.clone();
-        Rc::new(move |position: f32| {
+        handle(move |position: f32| {
             // The signal first, so the slider tracks the drag; then the call.
             // While muted this changes nothing audible, and is still right:
             // it is the level they come back at.
@@ -356,13 +459,13 @@ fn tile_menu(key: String, label: String, anchor: Ref<ViewHandle>, ctl: &Controls
             apply(&ctl, &k_change, position, silenced.peek().contains(&k_change));
         })
     };
-    let on_focus: Rc<dyn Fn()> = Rc::new(move || {
+    let on_focus = handle(move || {
         focus.set(if focused { None } else { Some(k_focus.clone()) });
         menu.set(None);
     });
-    let on_mute: Rc<dyn Fn()> = {
+    let on_mute = {
         let ctl = ctl.clone();
-        Rc::new(move || {
+        handle(move || {
             let mut all = silenced.get();
             let now_muted = !all.remove(&k_mute);
             if now_muted {
@@ -375,12 +478,11 @@ fn tile_menu(key: String, label: String, anchor: Ref<ViewHandle>, ctl: &Controls
             // the volume is right there to adjust.
         })
     };
-    let dismiss: Rc<dyn Fn()> = Rc::new(move || menu.set(None));
+    let dismiss = handle(move || menu.set(None));
     let focus_icon: Element = ui! { Icon(data = if focused { MINIMIZE_2 } else { MAXIMIZE_2 }, size = 15.0) };
-    let mute_icon = switch(
-        move || silenced.get().contains(&k_icon),
-        |&muted: &bool| ui! { Icon(data = if muted { VOLUME_2 } else { VOLUME_X }, size = 15.0) },
-    );
+    let mute_icon: Element = ui! {
+        Icon(data = rx!(if silenced.get().contains(&k_icon) { VOLUME_2 } else { VOLUME_X }), size = 15.0)
+    };
     ui! {
         Menu(
             target = Some(AnchorTarget::from(anchor)),
@@ -430,204 +532,189 @@ fn tile_menu(key: String, label: String, anchor: Ref<ViewHandle>, ctl: &Controls
     }
 }
 
-fn cell(tile: Tile, ctl: &Controls, side: bool) -> Element {
-    let (speaking, focus) = (ctl.speaking, ctl.focus);
-    let id = tile.id;
-    let key = tile.key.clone();
-    let shown_key = key.clone();
-    let fresh = !ctl.entered.peek().contains(&key);
-    let menu_label = tile.label.clone();
-    let button_label = format!("Options for {}", tile.label);
-    let label = tile.label;
-    let body: Element = match tile.video {
-        Some(video) => video,
-        None => ui! {
-            Avatar(initials = initials(id), tone = avatar_color(id), size = AvatarSize::Lg)
-        },
+/// A remote tile's corner button, and the menu it opens. Built per name, so
+/// the button's accessible name follows a name arriving; the menu anchors to
+/// the button built with it.
+#[component]
+fn TileCorner(#[prop(static)] name: String, #[prop(static)] key: String, #[prop(required)] ctl: Controls) -> Element {
+    let menu = ctl.menu;
+    let anchor: Ref<PressableHandle> = Ref::new();
+    let open = {
+        let key = key.clone();
+        handle(move || menu.set(Some(key.clone())))
     };
-    // A screen is not someone speaking; only people get the ring.
-    let ringed = !tile.screen;
-    let press_children: Vec<Element> = vec![
-        body,
-        {
-            let mut name = Vec::new();
-            if let Some(unreadable) = tile.unreadable {
-                name.push(switch(
-                    move || unreadable(),
-                    |&on: &bool| {
-                        if on {
-                            let icon = ui! { Icon(data = SHIELD_ALERT, size = 14.0, tone = Some(tone::Warning.into())) };
-                            let mark: Element = runtime_core::view(vec![icon])
-                                .a11y_role(Role::Image)
-                                .a11y_label("Cannot decrypt")
-                                .into();
-                            ui! { Tooltip(text = "Cannot decrypt — they are not using this call's key".to_string()) { mark } }
-                        } else {
-                            runtime_core::fragment(Vec::new())
-                        }
-                    },
-                ));
-            }
-            if let Some(muted) = tile.muted {
-                name.push(switch(
-                    move || muted(),
-                    |&on: &bool| {
-                        if on {
-                            let icon = ui! { Icon(data = MIC_OFF, size = 14.0, tone = Some(tone::Danger.into())) };
-                            runtime_core::view(vec![icon]).a11y_role(Role::Image).a11y_label("Mic off").into()
-                        } else {
-                            runtime_core::fragment(Vec::new())
-                        }
-                    },
-                ));
-            }
-            if tile.volume {
-                let (silenced, key) = (ctl.silenced, key.clone());
-                name.push(switch(
-                    move || silenced.get().contains(&key),
-                    |&on: &bool| {
-                        if on {
-                            ui! { Icon(data = VOLUME_X, size = 14.0, tone = Some(tone::Danger.into())) }
-                        } else {
-                            runtime_core::fragment(Vec::new())
-                        }
-                    },
-                ));
-            }
-            name.push(ui! { Typography(content = label, kind = typography_kind::Caption) });
-            let pill: Element = runtime_core::view(name).with_style(|| StyleApplication::new(Name::sheet())).into();
-            pill
-        },
-    ];
-    // Click to focus; click the focused tile to go back to the grid.
-    let focus_key = key.clone();
-    let press: Element = pressable(press_children, move || {
-        let again = focus.get().as_deref() == Some(focus_key.as_str());
-        focus.set(if again { None } else { Some(focus_key.clone()) });
-    })
-    .with_style(|| StyleApplication::new(Press::sheet()))
-    .into();
-
-    let mut children = vec![press];
-    if tile.volume {
-        let menu = ctl.menu;
-        let open_key = key.clone();
-        let open: Rc<dyn Fn()> = Rc::new(move || menu.set(Some(open_key.clone())));
-        // IconButton takes no accessible name; its wrapper carries one, and is
-        // what the menu anchors to.
-        let button_anchor: Ref<ViewHandle> = Ref::new();
-        let button: Element = runtime_core::view(vec![ui! {
+    let (button_label, bind_to) = (Some(format!("Options for {name}")), Some(anchor.clone()));
+    let open_key = key.clone();
+    ui! {
+        view(style = || StyleApplication::new(Corner::sheet())) {
             IconButton(
-                glyph = String::new(),
                 icon = Some(ELLIPSIS_VERTICAL),
                 tone = tone::Neutral,
                 variant = variant::Soft,
                 size = IconButtonSize::Sm,
                 on_click = open,
+                label = button_label,
+                tooltip = Some("More".to_string()),
+                bind_to = bind_to,
             )
-        }])
-        .a11y_role(Role::Group)
-        .a11y_label(button_label)
-        .bind(button_anchor.clone())
-        .into();
-        children.push(ui! {
-            view(style = || StyleApplication::new(Corner::sheet())) {
-                Tooltip(text = "More".to_string()) { button }
-            }
-        });
+        }
         // Only this region rebuilds when the menu opens or closes, so nobody's
         // video restarts for it.
-        let (ctl, region_key) = (ctl.clone(), key.clone());
-        children.push(switch(
-            move || menu.get().as_deref() == Some(region_key.as_str()),
-            move |&open: &bool| {
-                let inner: Vec<Element> = if open {
-                    vec![tile_menu(key.clone(), menu_label.clone(), button_anchor.clone(), &ctl)]
-                } else {
-                    Vec::new()
-                };
-                ui! { view(style = || StyleApplication::new(Nowhere::sheet())) { inner } }
-            },
-        ));
-    }
-    // A new tile is drawn clear, then marked entered a moment later, which
-    // its style eases to — the delay lets the browser paint the start first.
-    let entered = ctl.entered;
-    if fresh {
-        let key = shown_key.clone();
-        runtime_core::after_ms_detached(30, move || {
-            if entered.is_alive() {
-                entered.update(|all| {
-                    let mut all = all.clone();
-                    all.insert(key);
-                    all
-                });
+        view(style = || StyleApplication::new(Nowhere::sheet())) {
+            if menu.get().as_deref() == Some(open_key.as_str()) {
+                TileMenu(key = key.clone(), label = name.clone(), anchor = anchor.clone(), ctl = ctl.clone())
             }
-        });
+        }
     }
-    runtime_core::view(children)
-        .with_style(move || {
+}
+
+/// A tile's video, from the caller's player; its avatar if there is none yet.
+#[component]
+fn Picture(#[prop(required)] tile: Tile, #[prop(required)] player: Rc<dyn Fn(&Tile) -> Option<Element>>) -> Element {
+    let id = tile.id();
+    match player(&tile) {
+        Some(video) => video,
+        None => ui! { Avatar(initials = initials(id), tone = avatar_color(id), size = AvatarSize::Lg) },
+    }
+}
+
+/// What a tile shows under its press area: the picture, and the name pill
+/// with its marks. Every mark reads its signal live, so a mute or a name
+/// repaints the pill and not the tile (whose video would restart).
+#[component]
+fn TileFace(
+    #[prop(required)] tile: Tile,
+    #[prop(required)] ctl: Controls,
+    #[prop(required)] video: runtime_core::Memo<bool>,
+    #[prop(required)] label: runtime_core::Memo<String>,
+) -> Element {
+    let id = tile.id();
+    let (remote, is_me, is_person) = (tile.remote(), matches!(tile, Tile::Me { .. }), matches!(tile, Tile::Person { .. }));
+    let (unreadable, muted, mic_off, silenced) = (ctl.unreadable, ctl.muted, ctl.mic_off, ctl.silenced);
+    let key = tile.key();
+    let player = ctl.player.clone();
+    ui! {
+        if video.get() {
+            Picture(tile = tile.clone(), player = player.clone())
+        } else {
+            Avatar(initials = initials(id), tone = avatar_color(id), size = AvatarSize::Lg)
+        }
+        view(style = || StyleApplication::new(Name::sheet())) {
+            if remote && unreadable.get().contains(&id) {
+                Tooltip(text = "Cannot decrypt — they are not using this call's key".to_string()) {
+                    view(a11y_role = Role::Image, a11y_label = "Cannot decrypt") {
+                        Icon(data = SHIELD_ALERT, size = 14.0, tone = Some(tone::Warning.into()))
+                    }
+                }
+            }
+            if (is_me && muted.get()) || (is_person && mic_off.get().contains(&id)) {
+                view(a11y_role = Role::Image, a11y_label = "Mic off") {
+                    Icon(data = MIC_OFF, size = 14.0, tone = Some(tone::Danger.into()))
+                }
+            }
+            if remote && silenced.get().contains(&key) {
+                Icon(data = VOLUME_X, size = 14.0, tone = Some(tone::Danger.into()))
+            }
+            Typography(content = rx!(label.get()), kind = typography_kind::Caption)
+        }
+    }
+}
+
+/// One tile: its face under a press area (click to focus; click the focused
+/// tile to go back to the grid) and, for someone else's, the corner button.
+/// The button sits outside the press area, so opening the menu does not also
+/// focus the tile.
+#[component]
+fn TileCell(#[prop(required)] tile: Tile, #[prop(required)] ctl: Controls, #[prop(static)] side: bool) -> Element {
+    let (speaking, focus, tiles) = (ctl.speaking, ctl.focus, ctl.tiles);
+    let id = tile.id();
+    let key = tile.key();
+    let remote = tile.remote();
+    // A screen is not someone speaking; only people get the ring.
+    let ringed = !tile.screen();
+    // The list keeps this tile while its key stays, so what changes under the
+    // key — a camera, a name — is read live from here.
+    let video = {
+        let key = key.clone();
+        memo(move || tiles.get().iter().any(|t| t.key() == key && t.video()))
+    };
+    let label = {
+        let (names, me, tile) = (ctl.names, ctl.me, tile.clone());
+        memo(move || tile.label(&names.get(), &me.get()))
+    };
+    // Drawn clear, then shown a moment later, which its style eases to — the
+    // delay lets the browser paint the start first.
+    let shown = signal(false);
+    runtime_core::after_ms_detached(30, move || {
+        if shown.is_alive() {
+            shown.set(true);
+        }
+    });
+    let focus_key = key.clone();
+    let face: Element = ui! { TileFace(tile = tile, ctl = ctl.clone(), video = video, label = label) };
+    // No `pressable` tag in `ui!`, so the press area is built by hand.
+    let press: Element = pressable(vec![face], move || {
+        let again = focus.get().as_deref() == Some(focus_key.as_str());
+        focus.set(if again { None } else { Some(focus_key.clone()) });
+    })
+    .with_style(|| StyleApplication::new(Press::sheet()))
+    .into();
+    ui! {
+        view(style = move || {
             let on = ringed && speaking.get().contains(&id);
-            let shown = entered.get().contains(&shown_key);
             StyleApplication::new(Cell::sheet())
                 .with("speaking", if on { "on" } else { "off" })
                 .with("place", if side { "side" } else { "grid" })
-                .with("shown", if shown { "on" } else { "off" })
-        })
-        .into()
+                .with("shown", if shown.get() { "on" } else { "off" })
+        }) {
+            press
+            if remote {
+                match label.get() {
+                    name => { TileCorner(name = name, key = key.clone(), ctl = ctl.clone()) }
+                }
+            }
+        }
+    }
 }
 
-/// The room, from its tiles in display order, with `focus` naming the tile
-/// (by [`Tile::key`]) that takes the main area, if any.
-pub fn room(tiles: Vec<Tile>, ctl: &Controls) -> Element {
-    let focused = ctl.focus.get();
-    // Forget who left, so they fade in again if they come back; and a newly
-    // focused tile fades in where it lands.
-    {
-        let present: BTreeSet<String> = tiles.iter().map(|t| t.key.clone()).collect();
-        let mut entered: BTreeSet<String> = ctl.entered.peek().intersection(&present).cloned().collect();
-        let mut last = ctl.last_focus.borrow_mut();
-        if *last != focused {
-            if let Some(f) = &focused {
-                entered.remove(f);
-            }
-            *last = focused.clone();
-        }
-        ctl.entered.set_untracked(entered);
-    }
-    let (main, rest) = {
-        let keys: Vec<&str> = tiles.iter().map(|t| t.key.as_str()).collect();
-        arrange(&keys, focused.as_deref())
-    };
-    let columns = if main.len() == 1 { 1 } else { split(main.len()).1 as usize };
-    let mut slots: Vec<Option<Tile>> = tiles.into_iter().map(Some).collect();
-    let mut take = |i: usize| slots[i].take().expect("each index once");
-    let mut cells: Vec<Element> = main.iter().map(|&i| cell(take(i), ctl, false)).collect();
-    // Pad the last row so every tile in the grid is the same size.
-    while cells.len() % columns != 0 {
-        cells.push(ui! { view(style = || StyleApplication::new(Filler::sheet())) {} });
-    }
-    let mut rows: Vec<Element> = Vec::new();
-    let mut cells = cells.into_iter();
-    loop {
-        let row: Vec<Element> = cells.by_ref().take(columns).collect();
-        if row.is_empty() {
-            break;
-        }
-        rows.push(ui! { view(style = || StyleApplication::new(Row::sheet())) { row } });
-    }
-    let side: Vec<Element> = rest.iter().map(|&i| cell(take(i), ctl, true)).collect();
-    let side: Vec<Element> = if side.is_empty() {
-        Vec::new()
-    } else {
-        vec![ui! {
-            scroll_view(style = || StyleApplication::new(Side::sheet())) { side }
-        }]
-    };
+/// The overflow column, of whatever the grid does not hold.
+#[component]
+fn SideColumn(#[prop(required)] tiles: runtime_core::Memo<Vec<Tile>>, #[prop(required)] ctl: Controls) -> Element {
     ui! {
-        view(style = || StyleApplication::new(Room::sheet())) {
-            view(style = || StyleApplication::new(Main::sheet())) { rows }
-            side
+        scroll_view(style = || StyleApplication::new(Side::sheet())) {
+            for tile in tiles, key = tile.key() {
+                TileCell(tile = tile.clone(), ctl = ctl.clone(), side = true)
+            }
+        }
+    }
+}
+
+/// The room: the grid (or the focused tile), and the side column when anything
+/// is left over. Both are keyed lists, so a join or a leave touches only that
+/// tile.
+#[component]
+pub fn Room(#[prop(required)] ctl: Controls) -> Element {
+    let (tiles, focus) = (ctl.tiles, ctl.focus);
+    let main = memo(move || placed(&tiles.get(), focus.get().as_deref()).0);
+    let side = memo(move || placed(&tiles.get(), focus.get().as_deref()).1);
+    let (grid_ctl, side_ctl) = (ctl.clone(), ctl);
+    ui! {
+        view(style = || StyleApplication::new(RoomStyle::sheet())) {
+            view(style = || StyleApplication::new(Main::sheet())) {
+                for tile in main, key = tile.key() {
+                    view(style = move || {
+                        let (columns, rows) = shape(main.get().len());
+                        StyleApplication::new(Slot::sheet())
+                            .with("columns", count_variant(columns))
+                            .with("rows", count_variant(rows))
+                    }) {
+                        TileCell(tile = tile.clone(), ctl = grid_ctl.clone())
+                    }
+                }
+            }
+            if !side.get().is_empty() {
+                SideColumn(tiles = side, ctl = side_ctl.clone())
+            }
         }
     }
 }
@@ -650,6 +737,40 @@ mod tests {
         let (grid, columns) = split(14);
         assert_eq!((grid, columns), (GRID_MAX, 3));
         assert_eq!(14 - grid, 5, "five in the side column");
+    }
+
+    #[test]
+    fn the_grid_shape_divides_both_ways() {
+        assert_eq!(shape(0), (1, 1));
+        assert_eq!(shape(1), (1, 1));
+        assert_eq!(shape(3), (2, 2));
+        assert_eq!(shape(5), (3, 2));
+        assert_eq!(shape(14), (3, 3), "the grid stops at nine");
+    }
+
+    #[test]
+    fn a_tile_keeps_its_key_across_its_camera() {
+        assert_eq!(Tile::Person { id: 3, camera: false }.key(), Tile::Person { id: 3, camera: true }.key());
+        assert_eq!(Tile::Me { camera: true }.key(), "me");
+        assert_eq!(Tile::Screen(3).key(), "screen:3");
+    }
+
+    #[test]
+    fn tiles_are_labelled_by_name_or_number() {
+        let names: BTreeMap<u32, String> = [(3, "Ada".to_string())].into_iter().collect();
+        assert_eq!(Tile::Person { id: 3, camera: false }.label(&names, ""), "Ada");
+        assert_eq!(Tile::Person { id: 4, camera: false }.label(&names, ""), "#4");
+        assert_eq!(Tile::Screen(3).label(&names, ""), "Ada's screen");
+        assert_eq!(Tile::Me { camera: false }.label(&names, ""), "You");
+        assert_eq!(Tile::Me { camera: false }.label(&names, "Bo"), "You (Bo)");
+    }
+
+    #[test]
+    fn placing_follows_the_arrangement() {
+        let tiles = vec![Tile::Me { camera: false }, Tile::Person { id: 1, camera: true }, Tile::Screen(1)];
+        let (main, side) = placed(&tiles, Some("screen:1"));
+        assert_eq!(main, vec![Tile::Screen(1)]);
+        assert_eq!(side, vec![Tile::Me { camera: false }, Tile::Person { id: 1, camera: true }]);
     }
 
     #[test]

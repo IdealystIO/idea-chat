@@ -5,18 +5,19 @@
 use chat_api::files::Purpose;
 use chat_model::{ChannelKind, Id, Invite, Status};
 use icons_lucide::{LAPTOP, LOG_OUT, SHIELD_CHECK, TRASH_2, X};
+use idea_ui::components::card::variant as card_variant;
 use idea_ui::{
-    tone, typography_kind, variant, Alert, AvatarSize, Button, Divider, Field, Icon, IdeaThemeRef, Modal, SegmentOption,
-    SegmentedControl, Select, SelectOption, Textarea, Typography,
+    tone, typography_kind, variant, Alert, AvatarSize, Button, Card, Divider, Field, Icon, IdeaThemeRef, ListItem, Modal,
+    SegmentOption, SegmentedControl, Select, SelectOption, Textarea, Typography,
 };
 use runtime_core::{
-    component, memo, rx, signal, stylesheet, ui, AlignItems, Element, FlexDirection, FontWeight, JustifyContent,
-    Length, Signal,
+    component, effect, memo, rx, signal, stylesheet, ui, AlignItems, Element, FlexDirection, FontWeight,
+    JustifyContent, ScopeAlive, Signal,
 };
 
-use crate::bits::{Action, NavRow, NavRowSelected, PersonAvatar, RowLabel};
-use crate::forms::{cb, cb1, set, Form};
-use crate::nav::{style, Tap};
+use crate::bits::{Action, PersonAvatar, RowLabel};
+use crate::forms::{cb, cb1, set, toast, Form};
+use crate::overlays::held;
 use crate::store::{store, Settings, SpacePage};
 
 stylesheet! {
@@ -100,17 +101,11 @@ stylesheet! {
 }
 
 stylesheet! {
-    Card<IdeaThemeRef> {
-        base(t) {
+    CardRow<()> {
+        base(_t) {
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::Center,
             gap: 14.0,
-            padding_left: 16.0,
-            padding_right: 16.0,
-            padding_top: 14.0,
-            padding_bottom: 14.0,
-            border_radius: 12.0,
-            background: t.color.background(),
         }
     }
 }
@@ -126,20 +121,46 @@ stylesheet! {
 }
 
 stylesheet! {
-    ListRow<IdeaThemeRef> {
-        base(t) {
+    /// A device: its security code needs a line of its own under the name,
+    /// which ListItem's one-line label has no room for.
+    DeviceRow<()> {
+        base(_t) {
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::Center,
             gap: 12.0,
             min_height: 52.0,
-            border_bottom_width: 1.0,
-            border_color: t.color.border(),
         }
     }
 }
 
+stylesheet! {
+    Trail<()> {
+        base(_t) {
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            gap: 8.0,
+        }
+    }
+}
+
+/// The settings modal. It stays mounted and follows `ui.settings`, so it
+/// animates out when settings close.
 #[component]
-pub fn SettingsModal(#[prop(static, default = Settings::Profile)] start: Settings) -> Element {
+pub fn SettingsModal() -> Element {
+    let ui = store().ui();
+    let shown = held(ui.settings);
+    ui! {
+        Modal(
+            open = rx!(ui.settings.get().is_some()),
+            width = 820.0,
+            on_dismiss = Some(cb(move || ui.settings.set(None))),
+            content = move || ui! { if let Some(start) = shown.get() { SettingsBody(start = start) } },
+        )
+    }
+}
+
+#[component]
+fn SettingsBody(#[prop(required)] start: Settings) -> Element {
     let s = store();
     let ui = s.ui();
     let page = signal(start);
@@ -155,11 +176,7 @@ pub fn SettingsModal(#[prop(static, default = Settings::Profile)] start: Setting
         Settings::Channel(c) => Some(c),
         _ => None,
     };
-    let close = cb(move || ui.settings.set(None));
     ui! {
-        Modal(open = true, width = 820.0, on_dismiss = Some(close.clone()), content = move || {
-            let space_name = space_name.clone();
-            ui! {
             view(style = Shell()) {
                 view(style = Side()) {
                     view(style = SideHead()) { Typography(content = "YOU".to_string(), kind = typography_kind::Overline, muted = true) }
@@ -197,18 +214,13 @@ pub fn SettingsModal(#[prop(static, default = Settings::Profile)] start: Setting
                     }
                 }
             }
-            }
-        })
     }
 }
 
 #[component]
-fn PageLink(#[prop(static)] label: String, #[prop(static, default = signal(Settings::Profile))] page: Signal<Settings>, #[prop(static, default = Settings::Profile)] to: Settings) -> Element {
-    let on = memo(move || page.get() == to);
+fn PageLink(#[prop(static)] label: String, #[prop(required)] page: Signal<Settings>, #[prop(required)] to: Settings) -> Element {
     ui! {
-        Tap(on_press = cb(move || page.set(to)), label = label.clone(), style = style(NavRow().selected(runtime_core::derived(move || if on.get() { NavRowSelected::On } else { NavRowSelected::Off })))) {
-            Typography(content = label.clone(), kind = typography_kind::BodySm, weight = Some(FontWeight::Medium), lines = Some(1))
-        }
+        ListItem(label = label, on_press = Some(cb(move || page.set(to))), active = rx!(page.get() == to))
     }
 }
 
@@ -254,9 +266,11 @@ fn ProfilePage() -> Element {
         );
     });
     let busy = signal(false);
+    let alive = ScopeAlive::current();
     let pick = cb(move || {
         busy.set(true);
-        runtime_core::spawn_then(
+        runtime_core::spawn_then_in(
+            &alive,
             async move {
                 let files = crate::uploads::pick(true, false).await;
                 let Some(file) = files.first() else { return Ok(None) };
@@ -271,18 +285,20 @@ fn ProfilePage() -> Element {
             },
         );
     });
-    let remove = cb(move || runtime_core::spawn_then(chat_api::files::set_avatar(None), |_| {}));
+    let remove = cb(|| crate::forms::fire(chat_api::files::set_avatar(None)));
     ui! {
         view(style = crate::bits::Col()) {
             Title(text = "Profile".to_string())
-            view(style = Card()) {
-                PersonAvatar(user = id, size = AvatarSize::Xl)
-                view(style = RowLabel()) {
-                    Typography(content = "Your picture".to_string(), weight = Some(FontWeight::Medium))
-                    Typography(content = "Square images look best. Up to 8 MB.".to_string(), kind = typography_kind::Caption, muted = true)
+            Card(variant = card_variant::Flat) {
+                view(style = CardRow()) {
+                    PersonAvatar(user = id, size = AvatarSize::Xl)
+                    view(style = RowLabel()) {
+                        Typography(content = "Your picture".to_string(), weight = Some(FontWeight::Medium))
+                        Typography(content = "Square images look best. Up to 8 MB.".to_string(), kind = typography_kind::Caption, muted = true)
+                    }
+                    Button(label = "Upload".to_string(), size = idea_ui::size::Sm, on_click = pick, loading = rx!(busy.get()))
+                    Button(label = "Remove".to_string(), size = idea_ui::size::Sm, variant = variant::Ghost, tone = tone::Neutral, on_click = remove)
                 }
-                Button(label = "Upload".to_string(), size = idea_ui::size::Sm, on_click = pick, loading = rx!(busy.get()))
-                Button(label = "Remove".to_string(), size = idea_ui::size::Sm, variant = variant::Ghost, tone = tone::Neutral, on_click = remove)
             }
             if form.general.get().is_some() {
                 Alert(title = rx!(form.general.get().unwrap_or_default()), tone = tone::Danger, variant = variant::Soft)
@@ -317,17 +333,21 @@ fn AccountPage() -> Element {
         next.set(String::new());
         done.set(true);
     }));
-    let sign_out = cb(|| runtime_core::spawn_then(chat_api::auth::sign_out(), |_| crate::app::signed_out()));
-    let everywhere = cb(|| runtime_core::spawn_then(chat_api::auth::sign_out_everywhere(), |_| crate::app::signed_out()));
+    // App-wide: signing out tears down this page, and the reply must still
+    // land to finish it.
+    let sign_out = cb(|| runtime_core::spawn_then_in(&ScopeAlive::immortal(), chat_api::auth::sign_out(), |_| crate::app::signed_out()));
+    let everywhere = cb(|| runtime_core::spawn_then_in(&ScopeAlive::immortal(), chat_api::auth::sign_out_everywhere(), |_| crate::app::signed_out()));
     ui! {
         view(style = crate::bits::Col()) {
             Title(text = "Account".to_string())
-            view(style = Card()) {
-                view(style = RowLabel()) {
-                    Typography(content = "EMAIL".to_string(), kind = typography_kind::Overline, muted = true)
-                    Typography(content = email.clone(), weight = Some(FontWeight::Medium))
+            Card(variant = card_variant::Flat) {
+                view(style = CardRow()) {
+                    view(style = RowLabel()) {
+                        Typography(content = "EMAIL".to_string(), kind = typography_kind::Overline, muted = true)
+                        Typography(content = email.clone(), weight = Some(FontWeight::Medium))
+                    }
+                    Icon(data = SHIELD_CHECK, size = 18.0, tone = Some(tone::Success.into()))
                 }
-                Icon(data = SHIELD_CHECK, size = 18.0, tone = Some(tone::Success.into()))
             }
             Typography(content = "Change password".to_string(), kind = typography_kind::H6)
             if done.get() {
@@ -376,15 +396,21 @@ fn DevicesPage() -> Element {
             Title(text = "Devices".to_string())
             Typography(content = "Calls are end-to-end encrypted to these devices. Compare a device's security code with the person you're calling to be sure nobody is in between.".to_string(), kind = typography_kind::BodySm, muted = true)
             for d in devices, key = d.id.to_string() {
-                view(style = ListRow()) {
-                    Icon(data = LAPTOP, size = 20.0)
-                    view(style = RowLabel()) {
-                        Typography(content = if Some(d.id) == this { format!("{} (this device)", d.name) } else { d.name.clone() }, weight = Some(FontWeight::Medium), lines = Some(1))
-                        Typography(content = chat_keys::PublicKey::from_text(&d.public_key).map(|k| chat_keys::fingerprint(&k)).unwrap_or_default(), kind = typography_kind::Caption, muted = true, font = Some(crate::forms::mono()))
+                view(style = crate::bits::Col()) {
+                    view(style = DeviceRow()) {
+                        Icon(data = LAPTOP, size = 20.0)
+                        view(style = RowLabel()) {
+                            Typography(content = if Some(d.id) == this { format!("{} (this device)", d.name) } else { d.name.clone() }, weight = Some(FontWeight::Medium), lines = Some(1))
+                            Typography(content = chat_keys::PublicKey::from_text(&d.public_key).map(|k| chat_keys::fingerprint(&k)).unwrap_or_default(), kind = typography_kind::Caption, muted = true, font = Some(crate::forms::mono()))
+                        }
+                        if Some(d.id) != this {
+                            Action(icon = TRASH_2, label = "Remove device".to_string(), tone = tone::Danger, on_click = {
+                                let id = d.id;
+                                cb(move || crate::forms::fire(chat_api::auth::remove_device(id)))
+                            })
+                        }
                     }
-                    if Some(d.id) != this {
-                        Action(icon = TRASH_2, label = "Remove device".to_string(), tone = tone::Danger, on_click = { let id = d.id; cb(move || runtime_core::spawn_then(chat_api::auth::remove_device(id), |_| {})) })
-                    }
+                    Divider()
                 }
             }
         }
@@ -400,9 +426,11 @@ fn SpaceOverview(#[prop(static)] space: Id) -> Element {
     let form = Form::new();
     let save = cb(move || form.submit(chat_api::spaces::rename_space(space, name.peek()), |_| {}));
     let busy = signal(false);
+    let alive = ScopeAlive::current();
     let icon = cb(move || {
         busy.set(true);
-        runtime_core::spawn_then(
+        runtime_core::spawn_then_in(
+            &alive,
             async move {
                 let files = crate::uploads::pick(true, false).await;
                 let Some(file) = files.first() else { return Ok(()) };
@@ -417,7 +445,9 @@ fn SpaceOverview(#[prop(static)] space: Id) -> Element {
             },
         );
     });
-    let delete = cb(move || runtime_core::spawn_then(chat_api::spaces::delete_space(space), move |r| match r {
+    // Session-wide: the reply closes settings and leaves the space, so it
+    // must land even if this page is gone by then.
+    let delete = cb(move || crate::forms::session(chat_api::spaces::delete_space(space), move |r| match r {
         Ok(_) => {
             ui.settings.set(None);
             crate::shell::go(crate::store::Place::Home);
@@ -451,8 +481,9 @@ fn SpaceMembers(#[prop(static)] space: Id) -> Element {
         let s = s.clone();
         memo(move || {
             s.read(|st| {
-                let mut v: Vec<(Id, Id, bool)> = st.spaces.get(&space).map(|sp| sp.members.iter().map(|(u, m)| (*u, m.roles.first().copied().unwrap_or(Id::nil()), *u == sp.owner)).collect()).unwrap_or_default();
-                v.sort_by_cached_key(|(u, _, owned)| (!owned, st.display_name(*u).to_lowercase()));
+                let Some(sp) = st.spaces.get(&space) else { return Vec::new() };
+                let mut v: Vec<Id> = sp.members.keys().copied().collect();
+                v.sort_by_cached_key(|u| (*u != sp.owner, st.display_name(*u).to_lowercase()));
                 v
             })
         })
@@ -460,76 +491,111 @@ fn SpaceMembers(#[prop(static)] space: Id) -> Element {
     ui! {
         view(style = crate::bits::Col()) {
             Title(text = "Members".to_string())
-            // The line shows the member's first role name read-only; the old
-            // Member/Admin picker has no named-role equivalent for renaming or
-            // per-role permission editing, which a later task will add.
-            for (user, role, owned) in members, key = user.to_string() {
-                MemberLine(space = space, user = user, role = role, owned = owned)
+            // Each line shows the member's first role and, where you may
+            // grant roles, a picker for it.
+            for user in members, key = user.to_string() {
+                MemberLine(space = space, user = user)
             }
         }
     }
 }
 
+/// One member. Rows are keyed by user and kept across updates, so the role
+/// and ownership are read live here rather than passed in.
 #[component]
-fn MemberLine(#[prop(static)] space: Id, #[prop(static)] user: Id, #[prop(static, default = Id::nil())] role: Id, #[prop(static)] owned: bool) -> Element {
+fn MemberLine(#[prop(static)] space: Id, #[prop(static)] user: Id) -> Element {
     let s = store();
     let name = s.peek(|st| st.display_name(user));
-    let label = s.peek(|st|
-        if owned {
-            "Owner".to_string()
-        } else {
-            st.spaces.get(&space).and_then(|sp| sp.roles.get(&role)).map(|r| r.name.clone()).unwrap_or_else(|| "Member".to_string())
-        }
-    );
-    let grants = s.peek(|st| {
-        let Some(sp) = st.spaces.get(&space) else { return Vec::<SelectOption>::new() };
-        let Some(me) = st.me_id() else { return Vec::<SelectOption>::new() };
-        vec![SelectOption::new(Id::nil().to_string(), "Member".to_string())].into_iter()
-            .chain(sp.roles.values().filter(|r| chat_model::perms::can_grant(sp, me, user, r.id)).map(|r| SelectOption::new(r.id.to_string(), r.name.clone())))
-            .collect()
+    let role = {
+        let s = s.clone();
+        memo(move || s.read(|st| st.spaces.get(&space).and_then(|sp| sp.members.get(&user)).and_then(|m| m.roles.first().copied()).unwrap_or(Id::nil())))
+    };
+    let label = {
+        let s = s.clone();
+        memo(move || {
+            let role = role.get();
+            s.read(|st| {
+                let Some(sp) = st.spaces.get(&space) else { return String::new() };
+                if sp.owner == user {
+                    "Owner".to_string()
+                } else {
+                    sp.roles.get(&role).map(|r| r.name.clone()).unwrap_or_else(|| "Member".to_string())
+                }
+            })
+        })
+    };
+    // The roles you may give this member, as (id, name).
+    let grants = {
+        let s = s.clone();
+        memo(move || {
+            s.read(|st| {
+                let (Some(sp), Some(me)) = (st.spaces.get(&space), st.me_id()) else { return Vec::new() };
+                std::iter::once((Id::nil().to_string(), "Member".to_string()))
+                    .chain(sp.roles.values().filter(|r| chat_model::perms::can_grant(sp, me, user, r.id)).map(|r| (r.id.to_string(), r.name.clone())))
+                    .collect::<Vec<_>>()
+            })
+        })
+    };
+    let can_remove = {
+        let s = s.clone();
+        memo(move || s.read(|st| st.spaces.get(&space).is_some_and(|sp| chat_model::perms::can_moderate(sp, st.me_id().unwrap_or_default(), user))))
+    };
+    // The picker shows the live role; a pick shows at once and goes back if
+    // the server refuses it.
+    let value = signal(role.peek().to_string());
+    effect!({
+        value.set(role.get().to_string());
     });
-    let can_remove = s.peek(|st| st.spaces.get(&space).is_some_and(|sp| chat_model::perms::can_moderate(sp, st.me_id().unwrap_or_default(), user)));
-    let value = signal(role.to_string());
+    let alive = ScopeAlive::current();
     let on_role = cb1(move |v: String| {
         let to = v.parse::<Id>().ok().filter(|r| *r != Id::nil()).map(|r| vec![r]).unwrap_or_default();
         value.set(v);
-        runtime_core::spawn_then(chat_api::spaces::set_roles(space, user, to), |r| {
+        runtime_core::spawn_then_in(&alive, chat_api::spaces::set_roles(space, user, to), move |r| {
             if let Err(e) = r {
-                idea_ui::push_toast(chat_api::describe(&e), tone::Danger);
+                value.set(role.peek().to_string());
+                toast(&e);
             }
         });
     });
-    let remove = cb(move || runtime_core::spawn_then(chat_api::spaces::remove_member(space, user), |r| {
-        if let Err(e) = r {
-            idea_ui::push_toast(chat_api::describe(&e), tone::Danger);
-        }
-    }));
-    let can_grant = grants.len() > 1;
+    let remove = cb(move || crate::forms::fire(chat_api::spaces::remove_member(space, user)));
+    let remove_label = format!("Remove {name}");
     ui! {
-        view(style = ListRow()) {
-            PersonAvatar(user = user, size = AvatarSize::Sm)
-            view(style = RowLabel()) {
-                Typography(content = name.clone(), weight = Some(FontWeight::Medium), lines = Some(1))
-                Typography(content = label, kind = typography_kind::Caption, muted = true)
-            }
-            if can_grant {
-                Select(value = value, on_change = on_role.clone(), options = grants.clone(), size = idea_ui::SelectSize::Sm)
-            }
-            if can_remove {
-                Action(icon = X, label = format!("Remove {name}"), tone = tone::Danger, on_click = remove.clone())
-            }
-        }
+        ListItem(
+            label = name,
+            leading = Some(ui! { PersonAvatar(user = user, size = AvatarSize::Sm) }),
+            trailing = Some(ui! {
+                view(style = Trail()) {
+                    Typography(content = rx!(label.get()), kind = typography_kind::Caption, muted = true)
+                    if grants.get().len() > 1 {
+                        Select(
+                            value = value,
+                            on_change = on_role.clone(),
+                            options = rx!(grants.get().into_iter().map(|(id, name)| SelectOption::new(id, name)).collect::<Vec<_>>()),
+                            size = idea_ui::SelectSize::Sm,
+                        )
+                    }
+                    if can_remove.get() {
+                        Action(icon = X, label = remove_label.clone(), tone = tone::Danger, on_click = remove.clone())
+                    }
+                }
+            }),
+        )
     }
 }
 
 #[component]
 fn SpaceInvites(#[prop(static)] space: Id) -> Element {
     let list: Signal<Vec<Invite>> = signal(Vec::new());
-    let load = move || runtime_core::spawn_then(chat_api::spaces::invites(space), move |r| {
-        if let Ok(v) = r {
-            list.set(v);
+    let alive = ScopeAlive::current();
+    let load = {
+        let alive = alive.clone();
+        move || {
+            runtime_core::spawn_then_in(&alive, chat_api::spaces::invites(space), move |r| match r {
+                Ok(v) => list.set(v),
+                Err(e) => toast(&e),
+            })
         }
-    });
+    };
     load();
     let ui = store().ui();
     ui! {
@@ -541,24 +607,33 @@ fn SpaceInvites(#[prop(static)] space: Id) -> Element {
             if list.get().is_empty() {
                 Typography(content = "No invites are active.".to_string(), muted = true, kind = typography_kind::BodySm)
             }
-            for i in list, key = i.code.clone() {
-                view(style = ListRow()) {
-                    view(style = RowLabel()) {
-                        Typography(content = i.code.clone(), font = Some(crate::forms::mono()))
-                        Typography(content = format!("{} uses{}", i.uses, i.max_uses.map(|m| format!(" of {m}")).unwrap_or_default()), kind = typography_kind::Caption, muted = true)
-                    }
-                    Button(label = "Revoke".to_string(), size = idea_ui::size::Sm, variant = variant::Soft, tone = tone::Danger, on_click = {
-                        let code = i.code.clone();
-                        cb(move || runtime_core::spawn_then(chat_api::spaces::revoke_invite(space, code.clone()), move |_| load()))
-                    })
-                }
+            // Keyed by the use count too: a kept row doesn't re-render.
+            for i in list, key = format!("{}/{}/{:?}", i.code, i.uses, i.max_uses) {
+                ListItem(
+                    label = i.code.clone(),
+                    trailing = Some(ui! {
+                        view(style = Trail()) {
+                            Typography(content = format!("{} uses{}", i.uses, i.max_uses.map(|m| format!(" of {m}")).unwrap_or_default()), kind = typography_kind::Caption, muted = true)
+                            Button(label = "Revoke".to_string(), size = idea_ui::size::Sm, variant = variant::Soft, tone = tone::Danger, on_click = {
+                                let (code, alive, load) = (i.code.clone(), alive.clone(), load.clone());
+                                cb(move || {
+                                    let load = load.clone();
+                                    runtime_core::spawn_then_in(&alive, chat_api::spaces::revoke_invite(space, code.clone()), move |r| match r {
+                                        Ok(_) => load(),
+                                        Err(e) => toast(&e),
+                                    })
+                                })
+                            })
+                        }
+                    }),
+                )
             }
         }
     }
 }
 
 #[component]
-fn SpaceChannels(#[prop(static)] space: Id, #[prop(static, default = signal(Settings::Profile))] page: Signal<Settings>) -> Element {
+fn SpaceChannels(#[prop(static)] space: Id, #[prop(required)] page: Signal<Settings>) -> Element {
     let s = store();
     let channels = memo(move || {
         s.read(|st| {
@@ -568,12 +643,14 @@ fn SpaceChannels(#[prop(static)] space: Id, #[prop(static, default = signal(Sett
     ui! {
         view(style = crate::bits::Col()) {
             Title(text = "Channels".to_string())
-            for (id, name, kind) in channels, key = id.to_string() {
-                view(style = ListRow()) {
-                    Icon(data = if kind == ChannelKind::Voice { icons_lucide::VOLUME_2 } else { icons_lucide::HASH }, size = 16.0)
-                    view(style = RowLabel()) { Typography(content = name.clone(), weight = Some(FontWeight::Medium)) }
-                    Button(label = "Edit".to_string(), size = idea_ui::size::Sm, variant = variant::Soft, on_click = cb(move || page.set(Settings::Channel(id))))
-                }
+            // Keyed by the name too: a kept row doesn't re-render, and a
+            // renamed channel needs its new name shown.
+            for (id, name, kind) in channels, key = format!("{id}/{name}/{kind:?}") {
+                ListItem(
+                    label = name.clone(),
+                    leading = Some(ui! { Icon(data = if kind == ChannelKind::Voice { icons_lucide::VOLUME_2 } else { icons_lucide::HASH }, size = 16.0) }),
+                    trailing = Some(ui! { Button(label = "Edit".to_string(), size = idea_ui::size::Sm, variant = variant::Soft, on_click = cb(move || page.set(Settings::Channel(id)))) }),
+                )
             }
         }
     }
@@ -609,7 +686,8 @@ fn ChannelPage(#[prop(static)] channel: Id) -> Element {
             move |_| saved.set(true),
         );
     });
-    let delete = cb(move || runtime_core::spawn_then(chat_api::channels::delete_channel(channel), move |r| match r {
+    // Session-wide, like deleting a space: the reply closes settings.
+    let delete = cb(move || crate::forms::session(chat_api::channels::delete_channel(channel), move |r| match r {
         Ok(_) => {
             ui.settings.set(None);
             if let Some(sp) = space {
@@ -618,10 +696,9 @@ fn ChannelPage(#[prop(static)] channel: Id) -> Element {
         }
         Err(e) => crate::forms::toast(&e),
     }));
-    // The old "everyone/admins/owner" floors map onto permission masks, not
-    // role ids: each option offers a role's permission set as WHO CAN SEE/POST.
-    // Two roles with the same set collapse into one option; editing roles
-    // themselves is a later task.
+    // WHO CAN SEE/POST pick a permission mask, not a role id: each option
+    // offers a role's permission set, and roles with the same set share one
+    // option.
     let masks: std::collections::BTreeMap<u64, String> = space
         .and_then(|sp| s.peek(|st| st.spaces.get(&sp).map(|sp| sp.roles.values().map(|r| (r.permissions, r.name.clone())).collect())))
         .unwrap_or_default();

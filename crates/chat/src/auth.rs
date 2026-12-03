@@ -3,7 +3,7 @@
 
 use icons_lucide::{ARROW_LEFT, MESSAGES_SQUARE};
 use idea_ui::{
-    tone, typography_kind, variant, Alert, Button, Field, Icon, IdeaThemeRef, Typography,
+    tone, typography_kind, variant, Alert, Button, Card, CardPadding, Field, Icon, IdeaThemeRef, Typography,
 };
 use runtime_core::{
     component, rx, signal, stylesheet, ui, AlignItems, Element, FlexDirection, JustifyContent, KeyboardKind, Length,
@@ -18,7 +18,8 @@ enum Screen {
     #[default]
     SignIn,
     SignUp,
-    Verify { email: String },
+    /// `code` is set when the email's link brought it, to verify at once.
+    Verify { email: String, code: Option<String> },
     Forgot,
     Reset { email: String },
 }
@@ -39,26 +40,17 @@ stylesheet! {
 }
 
 stylesheet! {
-    /// The card: the design's 360-wide panel, never wider than the screen.
-    CardBox<IdeaThemeRef> {
-        base(t) {
+    /// The card's width: the design's panel, never wider than the screen.
+    CardWidth<()> {
+        base(_t) {
             width: 380.0,
             max_width: Length::pct(100.0),
-            flex_direction: FlexDirection::Column,
-            gap: 16.0,
-            padding_left: 32.0,
-            padding_right: 32.0,
-            padding_top: 32.0,
-            padding_bottom: 28.0,
-            border_radius: 16.0,
-            background: t.color.surface(),
-            border_width: 1.0,
-            border_color: t.color.border(),
         }
     }
 }
 
 stylesheet! {
+    /// The app's mark: a brand tile, not a widget idea-ui ships.
     Mark<IdeaThemeRef> {
         base(t) {
             width: 48.0,
@@ -100,12 +92,9 @@ stylesheet! {
 #[component]
 pub fn AuthScreens() -> Element {
     let start = match take_entry(|e| matches!(e, Entry::Verify { .. } | Entry::Reset { .. })) {
-        Some(Entry::Verify { email, code }) => {
-            // Arrived from the email's button: verify straight away.
-            let form = Form::new();
-            form.submit(chat_api::auth::verify_email(email.clone(), code), signed_in);
-            Screen::Verify { email }
-        }
+        // Arrived from the email's button: the code screen verifies it
+        // straight away, and shows why if it fails.
+        Some(Entry::Verify { email, code }) => Screen::Verify { email, code: Some(code) },
         Some(Entry::Reset { email, .. }) => Screen::Reset { email },
         _ => Screen::SignIn,
     };
@@ -114,14 +103,18 @@ pub fn AuthScreens() -> Element {
     let email = signal(String::new());
     ui! {
         view(style = Backdrop()) {
-            view(style = CardBox()) {
-                view(style = Mark()) { Icon(data = MESSAGES_SQUARE, size = 24.0, color = Some(runtime_core::Color("#FFFFFF".into()))) }
-                match screen.get() {
-                    Screen::SignIn => { SignIn(screen = screen, email = email) }
-                    Screen::SignUp => { SignUp(screen = screen, email = email) }
-                    Screen::Verify { email: e } => { Verify(screen = screen, address = e.clone()) }
-                    Screen::Forgot => { Forgot(screen = screen, email = email) }
-                    Screen::Reset { email: e } => { Reset(screen = screen, address = e.clone()) }
+            view(style = CardWidth()) {
+                Card(padding = CardPadding::Lg) {
+                    view(style = crate::bits::Col()) {
+                        view(style = Mark()) { Icon(data = MESSAGES_SQUARE, size = 24.0, color = rx!(Some(idea_ui::tokens().intent.primary.solid_text().resolve()))) }
+                        match screen.get() {
+                            Screen::SignIn => { SignIn(screen = screen, email = email) }
+                            Screen::SignUp => { SignUp(screen = screen, email = email) }
+                            Screen::Verify { email: e, code: c } => { Verify(screen = screen, address = e.clone(), arrived = c.clone()) }
+                            Screen::Forgot => { Forgot(screen = screen, email = email) }
+                            Screen::Reset { email: e } => { Reset(screen = screen, address = e.clone()) }
+                        }
+                    }
                 }
             }
         }
@@ -158,7 +151,7 @@ fn SignIn(#[prop(static)] screen: Signal<Screen>, #[prop(static)] email: Signal<
         // fresh code.
         form.submit_or(chat_api::auth::sign_in(address, password.peek()), signed_in, move |e| match e {
             server::ServerError::Failed(chat_api::ApiError::Unverified { email }) => {
-                screen.set(Screen::Verify { email: email.clone() });
+                screen.set(Screen::Verify { email: email.clone(), code: None });
                 true
             }
             _ => false,
@@ -204,7 +197,7 @@ fn SignUp(#[prop(static)] screen: Signal<Screen>, #[prop(static)] email: Signal<
         let address = email.peek();
         form.submit(
             chat_api::auth::sign_up(address, password.peek(), handle.peek(), name.peek()),
-            move |done| screen.set(Screen::Verify { email: done.email }),
+            move |done| screen.set(Screen::Verify { email: done.email, code: None }),
         );
     });
     // Suggest a username from the name, until one is typed.
@@ -245,7 +238,7 @@ fn SignUp(#[prop(static)] screen: Signal<Screen>, #[prop(static)] email: Signal<
 }
 
 #[component]
-fn Verify(#[prop(static)] screen: Signal<Screen>, #[prop(static)] address: String) -> Element {
+fn Verify(#[prop(static)] screen: Signal<Screen>, #[prop(static)] address: String, #[prop(static, default = None)] arrived: Option<String>) -> Element {
     let code = signal(String::new());
     let form = Form::new();
     let sent = signal(false);
@@ -259,6 +252,12 @@ fn Verify(#[prop(static)] screen: Signal<Screen>, #[prop(static)] address: Strin
         let verify = verify.clone();
         cb(move || verify(code.peek()))
     };
+    // A code from the email's link: submit it here, so a bad or expired one
+    // shows its error on this form.
+    if let Some(c) = arrived {
+        code.set(c.clone());
+        verify(c);
+    }
     // Six digits typed: no need to press anything.
     let on_code = crate::forms::cb1(move |v: String| {
         let digits: String = v.chars().filter(|c| c.is_ascii_digit()).take(6).collect();

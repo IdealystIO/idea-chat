@@ -11,12 +11,12 @@ use icons_lucide::{
     USERS, USER_PLUS, VOLUME_2, BELL_OFF, FOLDER_PLUS, MIC_OFF, HEADPHONE_OFF,
 };
 use idea_ui::{
-    tone, typography_kind, AnchorTarget, AvatarSize, ElementAlign, ElementSide, Icon, IdeaThemeRef, Menu, MenuItem,
+    tone, typography_kind, AnchorTarget, AvatarSize, Divider, ElementAlign, ElementSide, Icon, IdeaThemeRef, Menu, MenuItem,
     MenuLabel, MenuSeparator, Tooltip, Typography,
 };
 use runtime_core::{
     component, derived, memo, rx, signal, stylesheet, ui, AlignItems, ChildList, Element, FlexDirection,
-    JustifyContent, Length, Overflow, Position, PressableHandle, Ref, Signal, StyleProp,
+    JustifyContent, Length, Overflow, Position, PressableHandle, Ref, Signal, StyleProp, WriteSignal,
 };
 
 use crate::calls::CallStrip;
@@ -112,12 +112,10 @@ stylesheet! {
 }
 
 stylesheet! {
-    RailRule<IdeaThemeRef> {
-        base(t) {
+    /// How wide the rule under Home is; the rule is idea-ui's.
+    RailRule<()> {
+        base(_t) {
             width: 24.0,
-            height: 2.0,
-            border_radius: 1.0,
-            background: t.color.border_hover(),
             flex_shrink: 0.0,
         }
     }
@@ -154,7 +152,8 @@ stylesheet! {
 }
 
 stylesheet! {
-    /// Home's "find a conversation" box, a button dressed as a field.
+    /// Home's "find a conversation" box, a button dressed as a field: it
+    /// opens the picker rather than taking text, so it is not a `Field`.
     FindBox<IdeaThemeRef> {
         base(t) {
             flex_grow: 1.0,
@@ -230,6 +229,7 @@ stylesheet! {
 
 stylesheet! {
     /// A space (or Home) in the switcher: round, squaring off when chosen.
+    /// Not an `IconButton`: it holds a space's image or initials.
     Tile<IdeaThemeRef> {
         base(t) {
             width: 44.0,
@@ -328,7 +328,7 @@ fn Switcher() -> Element {
     ui! {
         view(style = Rail()) {
             HomeTile()
-            view(style = RailRule()) {}
+            view(style = RailRule()) { Divider() }
             scroll_view(style = RailList()) {
                 view(style = RailInner()) {
                     for space in spaces, key = space.to_string() {
@@ -391,7 +391,7 @@ fn SpaceTile(#[prop(static)] space: Id) -> Element {
                 Tap(on_press = cb(move || open_space(space)), label = name.peek(), style = style(Tile().selected(derived(move || if here.get() { TileSelected::On } else { TileSelected::Off })))) {
                     match info.get().and_then(|i| i.1) {
                         Some(icon) => { image(src = crate::platform::absolute(icon), alt = String::new(), style = TileImage()) }
-                        None => { Typography(content = initials(&name.peek()), kind = typography_kind::BodySm, weight = Some(runtime_core::FontWeight::SemiBold)) }
+                        None => { Typography(content = rx!(initials(&name.get())), kind = typography_kind::BodySm, weight = Some(runtime_core::FontWeight::SemiBold)) }
                     }
                 }
             }
@@ -443,6 +443,8 @@ fn HomeNav() -> Element {
 }
 
 stylesheet! {
+    /// A group conversation's mark, where a person's avatar would be.
+    /// idea-ui's `Avatar` takes initials or an image, not an icon.
     GroupMark<IdeaThemeRef> {
         base(t) {
             width: 32.0,
@@ -577,7 +579,7 @@ fn SpaceNav(#[prop(static)] space: Id) -> Element {
                 Icon(data = CHEVRON_DOWN, size = 16.0)
             }
             if menu_open.get() {
-                SpaceMenu(space = space, anchor = anchor, open = menu_open, admin = admin.peek())
+                SpaceMenu(space = space, anchor = anchor, open = menu_open.write_only(), admin = admin.peek())
             }
             scroll_view(style = NavScroll()) {
                 view(style = NavList()) {
@@ -598,8 +600,9 @@ fn SpaceNav(#[prop(static)] space: Id) -> Element {
 #[component]
 fn SpaceMenu(
     #[prop(static)] space: Id,
-    #[prop(static, default = Ref::new())] anchor: Ref<PressableHandle>,
-    #[prop(static, default = signal(false))] open: Signal<bool>,
+    #[prop(required)] anchor: Ref<PressableHandle>,
+    /// Closed by the menu itself, on a pick or a dismissal.
+    #[prop(required)] open: WriteSignal<bool>,
     #[prop(static)] admin: bool,
 ) -> Element {
     let s = store();
@@ -612,8 +615,11 @@ fn SpaceMenu(
             f();
         })
     };
+    // The menu closes as the item is picked, so the reply is anchored to the
+    // session rather than to this item, or the way home would be dropped.
+    let alive = s.alive().clone();
     let leave = item(cb(move || {
-        runtime_core::spawn_then(chat_api::spaces::leave_space(space), move |r| {
+        runtime_core::spawn_then_in(&alive, chat_api::spaces::leave_space(space), move |r| {
             if let Err(e) = r {
                 idea_ui::push_toast(chat_api::describe(&e), tone::Danger);
             } else {
@@ -621,7 +627,7 @@ fn SpaceMenu(
             }
         })
     }));
-    let mute = item(cb(move || runtime_core::spawn_then(chat_api::spaces::set_muted(space, !muted), |_| {})));
+    let mute = item(cb(move || crate::forms::fire(chat_api::spaces::set_muted(space, !muted))));
     ui! {
         Menu(target = Some(AnchorTarget::from(anchor)), on_dismiss = Some(cb(close)), align = ElementAlign::Start) {
             MenuItem(label = "Invite people".to_string(), leading = Some(ui! { Icon(data = USER_PLUS, size = 15.0) }), on_select = item(cb(move || ui.dialog.set(Some(Dialog::Invite(space))))))
@@ -629,7 +635,7 @@ fn SpaceMenu(
                 MenuItem(label = "Space settings".to_string(), leading = Some(ui! { Icon(data = SETTINGS, size = 15.0) }), on_select = item(cb(move || ui.settings.set(Some(Settings::Space(space, SpacePage::Overview))))))
                 MenuItem(label = "Create a channel".to_string(), leading = Some(ui! { Icon(data = PLUS, size = 15.0) }), on_select = item(cb(move || ui.dialog.set(Some(Dialog::CreateChannel { space, voice: false, category: None })))))
                 MenuItem(label = "Create a category".to_string(), leading = Some(ui! { Icon(data = FOLDER_PLUS, size = 15.0) }), on_select = item(cb(move || {
-                    runtime_core::spawn_then(chat_api::spaces::create_category(space, "New category".into()), |_| {})
+                    crate::forms::fire(chat_api::spaces::create_category(space, "New category".into()))
                 })))
             }
             MenuSeparator()
@@ -660,7 +666,7 @@ stylesheet! {
 fn CategoryLine(
     #[prop(static)] space: Id,
     #[prop(static)] category: Id,
-    #[prop(static, default = signal(BTreeSet::new()))] folded: Signal<BTreeSet<Id>>,
+    #[prop(required)] folded: Signal<BTreeSet<Id>>,
     admin: bool,
 ) -> Element {
     let s = store();
@@ -680,9 +686,11 @@ fn CategoryLine(
     });
     ui! {
         view(style = CategoryRow()) {
-            Tap(on_press = toggle, label = rx!(name.get()).get(), style = style(RowLabel())) {
+            // The press's accessible name is fixed at build (`a11y_label`
+            // takes no closure); the name shown below is live.
+            Tap(on_press = toggle, label = name.peek(), style = style(RowLabel())) {
                 view(style = InlineRow()) {
-                    Icon(data = rx!(if shut.get() { CHEVRON_RIGHT } else { CHEVRON_DOWN }).get(), size = 12.0)
+                    Icon(data = rx!(if shut.get() { CHEVRON_RIGHT } else { CHEVRON_DOWN }), size = 12.0)
                     Typography(content = rx!(name.get().to_uppercase()), kind = typography_kind::Overline, muted = true, lines = Some(1))
                 }
             }
@@ -736,11 +744,11 @@ fn ChannelLine(#[prop(static)] space: Id, #[prop(static)] channel: Id) -> Elemen
     });
     let here = memo(move || ui.place.get().channel() == Some(channel));
     let bright = memo(move || view.get().is_some_and(|v| v.unread && !v.muted));
-    let icon = match view.peek().map(|v| (v.kind, v.access)) {
+    let icon = memo(move || match view.get().map(|v| (v.kind, v.access)) {
         Some((_, Access::Locked)) => LOCK,
         Some((ChannelKind::Voice, _)) => VOLUME_2,
         _ => HASH,
-    };
+    });
     ui! {
         Tap(
             on_press = cb(move || go(Place::Channel { space, channel })),
@@ -749,7 +757,7 @@ fn ChannelLine(#[prop(static)] space: Id, #[prop(static)] channel: Id) -> Elemen
                 .selected(derived(move || if here.get() { NavRowSelected::On } else { NavRowSelected::Off }))
                 .unread(derived(move || if bright.get() { NavRowUnread::On } else { NavRowUnread::Off }))),
         ) {
-            Icon(data = icon, size = 16.0)
+            Icon(data = rx!(icon.get()), size = 16.0)
             view(style = RowLabel()) {
                 Typography(content = rx!(view.get().map(|v| v.name).unwrap_or_default()), lines = Some(1), weight = rx!(Some(if bright.get() { runtime_core::FontWeight::SemiBold } else { runtime_core::FontWeight::Normal })))
             }
@@ -823,10 +831,8 @@ fn InCallLine(#[prop(static)] channel: Id, #[prop(static)] user: Id) -> Element 
             }
             if view.get().is_some_and(|v| v.2) {
                 Icon(data = HEADPHONE_OFF, size = 13.0)
-            } else {
-                if view.get().is_some_and(|v| v.1) {
-                    Icon(data = MIC_OFF, size = 13.0)
-                }
+            } else if view.get().is_some_and(|v| v.1) {
+                Icon(data = MIC_OFF, size = 13.0)
             }
         }
     }
@@ -883,26 +889,25 @@ fn PresenceStrip() -> Element {
     ui! {
         view(style = Strip()) {
             Tap(on_press = cb(move || menu_open.set(!menu_open.peek())), label = "Set your status".to_string(), bind = Some(anchor), style = style(Me())) {
-                match me.get().map(|m| m.0) {
-                    Some(id) => { PersonAvatar(user = *id, size = AvatarSize::Sm, speaking = true) }
-                    None => { runtime_core::fragment(Vec::new()) }
+                if let Some(id) = me.get().map(|m| m.0) {
+                    PersonAvatar(user = id, size = AvatarSize::Sm, speaking = true)
                 }
                 view(style = RowLabel()) {
                     Typography(content = rx!(me.get().map(|m| m.1).unwrap_or_default()), kind = typography_kind::BodySm, weight = Some(runtime_core::FontWeight::SemiBold), lines = Some(1))
                     Typography(content = rx!(me.get().map(|m| m.2.text.clone().unwrap_or_else(|| presence_label(m.2.presence).to_string())).unwrap_or_default()), kind = typography_kind::Caption, muted = true, lines = Some(1))
                 }
             }
-            Action(icon = rx!(if ui.dark.get() { SUN } else { MOON }).get(), label = "Switch theme".to_string(), on_click = cb(move || ui.dark.set(!ui.dark.peek())))
+            Action(icon = rx!(if ui.dark.get() { SUN } else { MOON }), label = "Switch theme".to_string(), on_click = cb(move || ui.dark.set(!ui.dark.peek())))
             Action(icon = SETTINGS, label = "Settings".to_string(), on_click = cb(move || ui.settings.set(Some(Settings::Profile))))
         }
         if menu_open.get() {
-            StatusMenu(anchor = anchor, open = menu_open)
+            StatusMenu(anchor = anchor, open = menu_open.write_only())
         }
     }
 }
 
 #[component]
-fn StatusMenu(#[prop(static, default = Ref::new())] anchor: Ref<PressableHandle>, #[prop(static, default = signal(false))] open: Signal<bool>) -> Element {
+fn StatusMenu(#[prop(required)] anchor: Ref<PressableHandle>, #[prop(required)] open: WriteSignal<bool>) -> Element {
     let s = store();
     let current = s.peek(|st| st.me.as_ref().map(|m| m.status.clone())).unwrap_or_default();
     let status_text = current.text.clone();
@@ -910,14 +915,14 @@ fn StatusMenu(#[prop(static, default = Ref::new())] anchor: Ref<PressableHandle>
         let text = status_text.clone();
         Rc::new(move || {
             open.set(false);
-            runtime_core::spawn_then(chat_api::auth::set_status(Status { presence, text: text.clone() }), |_| {});
+            crate::forms::fire(chat_api::auth::set_status(Status { presence, text: text.clone() }));
         })
     };
     let clear_text = {
         let presence = current.presence;
         cb(move || {
             open.set(false);
-            runtime_core::spawn_then(chat_api::auth::set_status(Status { presence, text: None }), |_| {});
+            crate::forms::fire(chat_api::auth::set_status(Status { presence, text: None }));
         })
     };
     let ui = s.ui();

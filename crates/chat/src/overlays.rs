@@ -1,17 +1,19 @@
 //! What sits over everything: dialogs, a person's profile card, the media
 //! viewer, settings, the incoming-call card, and the connection banner.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use chat_model::{ChannelKind, Id, Invite, Relation};
-use icons_lucide::{CHECK, COPY, HASH, VOLUME_2, WIFI_OFF, X};
+use icons_lucide::{CHECK, COPY, HASH, VOLUME_2, X};
 use idea_ui::{
-    tone, typography_kind, variant, AvatarSize, Button, Field, Icon, IdeaThemeRef, Image, Modal, ModalPresentation, SegmentOption,
-    SegmentedControl, Spinner, SpinnerSize, Typography,
+    tone, typography_kind, variant, Adornment, AvatarSize, Button, Field, Icon, IdeaThemeRef, Image, ListItem, Modal,
+    SegmentOption, SegmentedControl, Spinner, SpinnerSize, Tag, Typography,
 };
 use runtime_core::{
-    component, memo, rx, signal, stylesheet, ui, AlignItems, Color, Element, FlexDirection, FlexWrap, FontWeight,
-    JustifyContent, Length, Position, Signal,
+    component, memo, rx, signal, stylesheet, ui, AlignItems, Element, FlexDirection, FlexWrap, FontWeight,
+    JustifyContent, Length, Memo, Position, ScopeAlive, Signal,
 };
 
 use crate::bits::{Action, PersonAvatar, RowLabel};
@@ -19,10 +21,21 @@ use crate::calls::Ringing;
 use crate::context::ProfilePanel;
 use crate::settings::SettingsModal;
 use crate::forms::{cb, cb1, on_enter, set, Form};
-use crate::nav::{style, Tap};
 use crate::platform;
 use crate::shell::{go, open_space};
 use crate::store::{store, Conn, Dialog, Place};
+
+/// The latest `Some` a slot held. A modal driven by the slot keeps showing
+/// it while it animates out after the slot goes back to `None`.
+pub(crate) fn held<T: Clone + PartialEq + 'static>(slot: Signal<Option<T>>) -> Memo<Option<T>> {
+    let last: Rc<RefCell<Option<T>>> = Rc::new(RefCell::new(None));
+    memo(move || {
+        if let Some(v) = slot.get() {
+            *last.borrow_mut() = Some(v);
+        }
+        last.borrow().clone()
+    })
+}
 
 /// Open (or make) the conversation with someone and go there.
 pub fn message_person(user: Id) {
@@ -32,7 +45,9 @@ pub fn message_person(user: Id) {
         go(Place::Direct(c));
         return;
     }
-    runtime_core::spawn_then(chat_api::channels::open_direct(user), move |r| match r {
+    // Session-wide: the reply navigates, so it must land even when the
+    // button that asked (a profile card, a friend row) has gone by then.
+    crate::forms::session(chat_api::channels::open_direct(user), move |r| match r {
         Ok(c) => {
             store().ui().profile.set(None);
             go(Place::Direct(c.id));
@@ -43,7 +58,8 @@ pub fn message_person(user: Id) {
 
 /// Call someone: open the conversation and start its call.
 pub fn call_person(user: Id) {
-    runtime_core::spawn_then(chat_api::channels::open_direct(user), move |r| match r {
+    // Session-wide, like `message_person`: the call outlives whatever started it.
+    crate::forms::session(chat_api::channels::open_direct(user), move |r| match r {
         Ok(c) => {
             store().ui().profile.set(None);
             go(Place::Direct(c.id));
@@ -66,55 +82,23 @@ stylesheet! {
     }
 }
 
-stylesheet! {
-    BannerPill<IdeaThemeRef> {
-        base(t) {
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::Center,
-            gap: 10.0,
-            padding_left: 14.0,
-            padding_right: 16.0,
-            padding_top: 8.0,
-            padding_bottom: 8.0,
-            border_radius: 999.0,
-            background: t.intent.warning.soft_bg(),
-            color: t.intent.warning.soft_text(),
-            border_width: 1.0,
-            border_color: t.intent.warning.border(),
-        }
-    }
-}
-
 #[component]
 pub fn Overlays() -> Element {
-    let s = store();
-    let ui = s.ui();
-    let conn = s.conn();
+    let conn = store().conn();
     ui! {
-        match ui.dialog.get() {
-            Some(d) => { DialogFor(dialog = *d) }
-            None => { runtime_core::fragment(Vec::new()) }
-        }
-        match ui.profile.get() {
-            Some(user) => { ProfileCard(user = *user) }
-            None => { runtime_core::fragment(Vec::new()) }
-        }
-        match ui.viewer.get() {
-            Some(file) => { Viewer(file = file.clone()) }
-            None => { runtime_core::fragment(Vec::new()) }
-        }
-        match ui.settings.get() {
-            Some(page) => { SettingsModal(start = *page) }
-            None => { runtime_core::fragment(Vec::new()) }
-        }
+        Dialogs()
+        ProfileCard()
+        Viewer()
+        SettingsModal()
         Ringing()
         if conn.get() == Conn::Reconnecting {
             view(style = Banner()) {
-                view(style = BannerPill()) {
-                    Spinner(size = SpinnerSize::Small)
-                    Icon(data = WIFI_OFF, size = 16.0)
-                    Typography(content = "Reconnecting… messages will catch up".to_string(), kind = typography_kind::BodySm, weight = Some(FontWeight::Medium))
-                }
+                Tag(
+                    label = "Reconnecting… messages will catch up".to_string(),
+                    tone = tone::Warning,
+                    variant = variant::Soft,
+                    leading = Adornment::element(|| ui! { Spinner(size = SpinnerSize::Small) }),
+                )
             }
         }
     }
@@ -151,45 +135,67 @@ stylesheet! {
     }
 }
 
-/// A dialog's frame: a title, what it is for, the close button, the body.
-#[component(children)]
-fn Frame(#[prop(static)] title: String, #[prop(static, default = String::new())] blurb: String, children: Vec<Element>) -> Element {
+/// A dialog's title, what it is for, and its close button: the modal's
+/// fixed header.
+#[component]
+fn DialogHead(#[prop(required)] dialog: Dialog) -> Element {
     let ui = store().ui();
+    let (title, blurb) = match dialog {
+        Dialog::CreateSpace => ("Create a space".to_string(), "A home for a group: channels to talk in, rooms to meet in."),
+        Dialog::JoinSpace => ("Join a space".to_string(), "Paste an invite link or code."),
+        Dialog::Invite(space) => {
+            let name = store().peek(|st| st.spaces.get(&space).map(|s| s.name.clone()).unwrap_or_default());
+            (format!("Invite people to {name}"), "Anyone with the link can join.")
+        }
+        Dialog::CreateChannel { .. } => ("Create a channel".to_string(), ""),
+        Dialog::NewMessage => ("New message".to_string(), "Pick one person, or a few for a group."),
+        Dialog::AddFriend => ("Add a friend".to_string(), "Add someone by their username."),
+        Dialog::StartThread { .. } => ("Start a thread".to_string(), "A side conversation, listed under its channel."),
+    };
     let has_blurb = !blurb.is_empty();
     ui! {
-        view(style = Sheet()) {
-            view(style = SheetHead()) {
-                view(style = RowLabel()) {
-                    Typography(content = title, kind = typography_kind::H5)
-                    if has_blurb {
-                        Typography(content = blurb.clone(), muted = true, kind = typography_kind::BodySm)
-                    }
+        view(style = SheetHead()) {
+            view(style = RowLabel()) {
+                Typography(content = title, kind = typography_kind::H5)
+                if has_blurb {
+                    Typography(content = blurb.to_string(), muted = true, kind = typography_kind::BodySm)
                 }
-                Action(icon = X, label = "Close".to_string(), on_click = cb(move || ui.dialog.set(None)))
             }
-            children
+            Action(icon = X, label = "Close".to_string(), on_click = cb(move || ui.dialog.set(None)))
         }
     }
 }
 
+/// The open dialog. The modal stays mounted and follows `ui.dialog`, so it
+/// animates out when the dialog closes.
 #[component]
-fn DialogFor(#[prop(static, default = Dialog::CreateSpace)] dialog: Dialog) -> Element {
+fn Dialogs() -> Element {
     let ui = store().ui();
+    let shown = held(ui.dialog);
     let close = cb(move || ui.dialog.set(None));
-    let width = match dialog {
-        Dialog::NewMessage => 480.0,
-        _ => 440.0,
-    };
+    // Each dialog's buttons stay in its body, not a `footer`: they act on
+    // state the body builds fresh on each open, which a footer can't reach.
     ui! {
-        Modal(open = true, width = width, on_dismiss = Some(close), content = move || match dialog {
-            Dialog::CreateSpace => ui! { CreateSpace() },
-            Dialog::JoinSpace => ui! { JoinSpace() },
-            Dialog::Invite(space) => ui! { InviteDialog(space = space) },
-            Dialog::CreateChannel { space, voice, category } => ui! { CreateChannel(space = space, voice = voice, category = category) },
-            Dialog::NewMessage => ui! { NewMessage() },
-            Dialog::AddFriend => ui! { AddFriend() },
-            Dialog::StartThread { channel, from } => ui! { StartThread(channel = channel, from = from) },
-        })
+        Modal(
+            open = rx!(ui.dialog.get().is_some()),
+            width = rx!(if matches!(shown.get(), Some(Dialog::NewMessage)) { 480.0 } else { 440.0 }),
+            on_dismiss = Some(close),
+            header = move || ui! { if let Some(d) = shown.get() { DialogHead(dialog = d) } },
+            content = move || ui! { if let Some(d) = shown.get() { DialogBody(dialog = d) } },
+        )
+    }
+}
+
+#[component]
+fn DialogBody(#[prop(required)] dialog: Dialog) -> Element {
+    match dialog {
+        Dialog::CreateSpace => ui! { CreateSpace() },
+        Dialog::JoinSpace => ui! { JoinSpace() },
+        Dialog::Invite(space) => ui! { InviteDialog(space = space) },
+        Dialog::CreateChannel { space, voice, category } => ui! { CreateChannel(space = space, voice = voice, category = category) },
+        Dialog::NewMessage => ui! { NewMessage() },
+        Dialog::AddFriend => ui! { AddFriend() },
+        Dialog::StartThread { channel, from } => ui! { StartThread(channel = channel, from = from) },
     }
 }
 
@@ -203,7 +209,7 @@ fn CreateSpace() -> Element {
         open_space(space);
     }));
     ui! {
-        Frame(title = "Create a space".to_string(), blurb = "A home for a group: channels to talk in, rooms to meet in.".to_string()) {
+        view(style = Sheet()) {
             Field(label = Some("Name".to_string()), value = name, on_change = set(name), autofocus = true, placeholder = Some("Book club".to_string()), error = rx!(form.error("name").or(form.general.get())), on_key_down = on_enter(make.clone()))
             view(style = Buttons()) {
                 Button(label = "Join one instead".to_string(), variant = variant::Ghost, tone = tone::Neutral, on_click = cb(move || ui.dialog.set(Some(Dialog::JoinSpace))))
@@ -223,7 +229,7 @@ fn JoinSpace() -> Element {
         open_space(space);
     }));
     ui! {
-        Frame(title = "Join a space".to_string(), blurb = "Paste an invite link or code.".to_string()) {
+        view(style = Sheet()) {
             Field(label = Some("Invite".to_string()), value = code, on_change = set(code), autofocus = true, placeholder = Some("https://…/invite/abc123 or abc123".to_string()), error = rx!(form.error("code").or(form.general.get())), on_key_down = on_enter(join.clone()))
             view(style = Buttons()) {
                 Button(label = "Create one instead".to_string(), variant = variant::Ghost, tone = tone::Neutral, on_click = cb(move || ui.dialog.set(Some(Dialog::CreateSpace))))
@@ -234,6 +240,8 @@ fn JoinSpace() -> Element {
 }
 
 stylesheet! {
+    // A read-only copy box: idea-ui's Field has no read-only mode, and a
+    // disabled one would grey out the link people are meant to copy.
     LinkBox<IdeaThemeRef> {
         base(t) {
             flex_direction: FlexDirection::Row,
@@ -261,17 +269,24 @@ fn InviteDialog(#[prop(static)] space: Id) -> Element {
     let expiry = signal("7d".to_string());
     let copied = signal(false);
     let error: Signal<Option<String>> = signal(None);
-    let make = move |which: String| {
-        let hours = match which.as_str() {
-            "1d" => Some(24),
-            "7d" => Some(24 * 7),
-            _ => None,
-        };
-        copied.set(false);
-        runtime_core::spawn_then(chat_api::spaces::create_invite(space, None, hours), move |r| match r {
-            Ok(i) => invite.set(Some(i)),
-            Err(e) => error.set(Some(chat_api::describe(&e))),
-        });
+    let alive = ScopeAlive::current();
+    let make = {
+        let alive = alive.clone();
+        move |which: String| {
+            let hours = match which.as_str() {
+                "1d" => Some(24),
+                "7d" => Some(24 * 7),
+                _ => None,
+            };
+            copied.set(false);
+            runtime_core::spawn_then_in(&alive, chat_api::spaces::create_invite(space, None, hours), move |r| match r {
+                Ok(i) => {
+                    error.set(None);
+                    invite.set(Some(i));
+                }
+                Err(e) => error.set(Some(chat_api::describe(&e))),
+            });
+        }
     };
     make(expiry.peek());
     let on_expiry = cb1(move |v: String| {
@@ -281,21 +296,20 @@ fn InviteDialog(#[prop(static)] space: Id) -> Element {
     let copy = cb(move || {
         if let Some(i) = invite.peek() {
             let link = invite_link(&i.code);
-            runtime_core::spawn_then(async move { clipboard::set_text(&link).await }, move |r| {
+            runtime_core::spawn_then_in(&alive, async move { clipboard::set_text(&link).await }, move |r| {
                 if r.is_ok() {
                     copied.set(true);
                 }
             });
         }
     });
-    let name = store().peek(|st| st.spaces.get(&space).map(|s| s.name.clone()).unwrap_or_default());
     ui! {
-        Frame(title = format!("Invite people to {name}"), blurb = "Anyone with the link can join.".to_string()) {
+        view(style = Sheet()) {
             view(style = LinkBox()) {
                 view(style = RowLabel()) {
                     Typography(content = rx!(invite.get().map(|i| invite_link(&i.code)).unwrap_or_else(|| "Making a link…".to_string())), lines = Some(1), font = Some(crate::forms::mono()), kind = typography_kind::BodySm)
                 }
-                Button(label = rx!(if copied.get() { "Copied".to_string() } else { "Copy".to_string() }), size = idea_ui::size::Sm, leading_icon = rx!(Some(if copied.get() { CHECK } else { COPY })).get(), on_click = copy)
+                Button(label = rx!(if copied.get() { "Copied".to_string() } else { "Copy".to_string() }), size = idea_ui::size::Sm, leading_icon = rx!(Some(if copied.get() { CHECK } else { COPY })), on_click = copy)
             }
             if error.get().is_some() {
                 Typography(content = rx!(error.get().unwrap_or_default()), tone = Some(tone::Danger.into()), kind = typography_kind::BodySm)
@@ -324,7 +338,7 @@ fn CreateChannel(#[prop(static)] space: Id, #[prop(static)] voice: bool, #[prop(
         });
     });
     ui! {
-        Frame(title = "Create a channel".to_string()) {
+        view(style = Sheet()) {
             SegmentedControl(value = rx!(kind.get()), on_change = cb1(move |v: String| kind.set(v)), block = true, options = vec![
                 SegmentOption::new("text", "Text".to_string()).leading(idea_ui::Adornment::Icon(HASH)),
                 SegmentOption::new("voice", "Voice".to_string()).leading(idea_ui::Adornment::Icon(VOLUME_2)),
@@ -348,22 +362,11 @@ stylesheet! {
 }
 
 stylesheet! {
-    PickRow<IdeaThemeRef> {
-        base(t) {
+    Trail<()> {
+        base(_t) {
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::Center,
-            gap: 10.0,
-            min_height: 44.0,
-            padding_left: 8.0,
-            padding_right: 8.0,
-            border_radius: 8.0,
-            cursor: runtime_core::Cursor::Pointer,
-        }
-        state hovered(t) { background: t.color.surface_alt() }
-        variant picked {
-            #[default]
-            off(_t) {}
-            on(t) { background: t.intent.primary.soft_bg() }
+            gap: 8.0,
         }
     }
 }
@@ -417,7 +420,7 @@ fn NewMessage() -> Element {
         n => format!("Start a group of {}", n + 1),
     });
     ui! {
-        Frame(title = "New message".to_string(), blurb = "Pick one person, or a few for a group.".to_string()) {
+        view(style = Sheet()) {
             Field(value = query, on_change = set(query), autofocus = true, placeholder = Some("Search by name or username".to_string()), accessibility_label = Some("Search people".to_string()))
             scroll_view(style = PickList()) {
                 for user in people, key = user.to_string() {
@@ -435,7 +438,7 @@ fn NewMessage() -> Element {
 }
 
 #[component]
-fn PersonPick(#[prop(static)] user: Id, #[prop(static, default = signal(BTreeSet::new()))] picked: Signal<BTreeSet<Id>>) -> Element {
+fn PersonPick(#[prop(static)] user: Id, #[prop(required)] picked: Signal<BTreeSet<Id>>) -> Element {
     let s = store();
     let (name, handle) = s.peek(|st| st.users.get(&user).map(|u| (u.display_name.clone(), u.handle.clone())).unwrap_or_default());
     let on = memo(move || picked.get().contains(&user));
@@ -447,16 +450,20 @@ fn PersonPick(#[prop(static)] user: Id, #[prop(static, default = signal(BTreeSet
         picked.set(p);
     });
     ui! {
-        Tap(on_press = toggle, label = name.clone(), style = style(PickRow().picked(runtime_core::derived(move || if on.get() { PickRowPicked::On } else { PickRowPicked::Off })))) {
-            PersonAvatar(user = user, size = AvatarSize::Sm)
-            view(style = RowLabel()) {
-                Typography(content = name.clone(), weight = Some(FontWeight::Medium), lines = Some(1))
-                Typography(content = format!("@{handle}"), kind = typography_kind::Caption, muted = true)
-            }
-            if on.get() {
-                Icon(data = CHECK, size = 18.0, tone = Some(tone::Primary.into()))
-            }
-        }
+        ListItem(
+            label = name,
+            on_press = Some(toggle),
+            active = rx!(on.get()),
+            leading = Some(ui! { PersonAvatar(user = user, size = AvatarSize::Sm) }),
+            trailing = Some(ui! {
+                view(style = Trail()) {
+                    Typography(content = format!("@{handle}"), kind = typography_kind::Caption, muted = true, lines = Some(1))
+                    if on.get() {
+                        Icon(data = CHECK, size = 18.0, tone = Some(tone::Primary.into()))
+                    }
+                }
+            }),
+        )
     }
 }
 
@@ -476,7 +483,7 @@ fn AddFriend() -> Element {
         });
     });
     ui! {
-        Frame(title = "Add a friend".to_string(), blurb = "Add someone by their username.".to_string()) {
+        view(style = Sheet()) {
             Field(label = Some("Username".to_string()), value = handle, on_change = set(handle), autofocus = true, placeholder = Some("username".to_string()), leading = idea_ui::Adornment::Element(std::rc::Rc::new(|| ui! { Typography(content = "@".to_string(), muted = true) })), error = rx!(form.error("handle").or(form.general.get())), on_key_down = on_enter(add.clone()))
             if sent.get().is_some() {
                 Typography(content = rx!(sent.get().unwrap_or_default()), tone = Some(tone::Success.into()), kind = typography_kind::BodySm)
@@ -506,7 +513,7 @@ fn StartThread(#[prop(static)] channel: Id, #[prop(static, default = None)] from
         }
     }));
     ui! {
-        Frame(title = "Start a thread".to_string(), blurb = "A side conversation, listed under its channel.".to_string()) {
+        view(style = Sheet()) {
             Field(label = Some("Thread name".to_string()), value = name, on_change = set(name), autofocus = true, error = rx!(form.error("name").or(form.general.get())), on_key_down = on_enter(make.clone()))
             view(style = Buttons()) {
                 Button(label = "Start thread".to_string(), on_click = make, loading = rx!(form.busy.get()))
@@ -517,10 +524,16 @@ fn StartThread(#[prop(static)] channel: Id, #[prop(static, default = None)] from
 
 /// Someone's profile, over whatever is on screen.
 #[component]
-fn ProfileCard(#[prop(static)] user: Id) -> Element {
+fn ProfileCard() -> Element {
     let ui = store().ui();
+    let shown = held(ui.profile);
     ui! {
-        Modal(open = true, width = 360.0, on_dismiss = Some(cb(move || ui.profile.set(None))), content = move || ui! { ProfilePanel(user = user) })
+        Modal(
+            open = rx!(ui.profile.get().is_some()),
+            width = 360.0,
+            on_dismiss = Some(cb(move || ui.profile.set(None))),
+            content = move || ui! { if let Some(user) = shown.get() { ProfilePanel(user = user) } },
+        )
     }
 }
 
@@ -529,7 +542,6 @@ stylesheet! {
         base(_t) {
             flex_direction: FlexDirection::Column,
             align_items: AlignItems::Center,
-            gap: 10.0,
         }
     }
 }
@@ -547,20 +559,39 @@ stylesheet! {
 
 /// An image, as large as the window allows.
 #[component]
-fn Viewer(#[prop(static, default = chat_model::Attachment { id: Id::nil(), name: String::new(), size: 0, content_type: String::new(), url: String::new(), width: None, height: None })] file: chat_model::Attachment) -> Element {
+fn Viewer() -> Element {
+    let ui = store().ui();
+    let shown = held(ui.viewer);
+    ui! {
+        Modal(
+            open = rx!(ui.viewer.get().is_some()),
+            width = 960.0,
+            on_dismiss = Some(cb(move || ui.viewer.set(None))),
+            header = move || ui! { if let Some(file) = shown.get() { ViewerHead(file = file) } },
+            content = move || ui! { if let Some(file) = shown.get() { ViewerImage(file = file) } },
+        )
+    }
+}
+
+#[component]
+fn ViewerHead(#[prop(required)] file: chat_model::Attachment) -> Element {
     let ui = store().ui();
     let url = platform::absolute(&file.url);
-    let name = file.name.clone();
     ui! {
-        Modal(open = true, width = 960.0, on_dismiss = Some(cb(move || ui.viewer.set(None))), content = move || ui! {
-            view(style = ViewerBox()) {
-                view(style = ViewerBar()) {
-                    view(style = RowLabel()) { Typography(content = name.clone(), weight = Some(FontWeight::Medium), lines = Some(1)) }
-                    link(external = url.clone()) { Typography(content = "Open original".to_string(), tone = Some(tone::Primary.into()), kind = typography_kind::BodySm) }
-                    Action(icon = X, label = "Close".to_string(), on_click = cb(move || ui.viewer.set(None)))
-                }
-                Image(src = url.clone(), alt = name.clone(), width = Some(900.0), height = Some(600.0))
-            }
-        })
+        view(style = ViewerBar()) {
+            view(style = RowLabel()) { Typography(content = file.name.clone(), weight = Some(FontWeight::Medium), lines = Some(1)) }
+            link(external = url) { Typography(content = "Open original".to_string(), tone = Some(tone::Primary.into()), kind = typography_kind::BodySm) }
+            Action(icon = X, label = "Close".to_string(), on_click = cb(move || ui.viewer.set(None)))
+        }
+    }
+}
+
+#[component]
+fn ViewerImage(#[prop(required)] file: chat_model::Attachment) -> Element {
+    let url = platform::absolute(&file.url);
+    ui! {
+        view(style = ViewerBox()) {
+            Image(src = url, alt = file.name.clone(), width = Some(900.0), height = Some(600.0))
+        }
     }
 }

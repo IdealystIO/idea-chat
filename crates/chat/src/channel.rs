@@ -11,7 +11,9 @@ use chat_model::{ChannelKind, Id};
 use icons_lucide::{
     ARROW_LEFT, HASH, LOCK_KEYHOLE, MENU, MESSAGES_SQUARE, PHONE, SEARCH, USERS, USER_PLUS, VIDEO, ARCHIVE,
 };
-use idea_ui::{tone, typography_kind, variant, AvatarSize, Button, Icon, IdeaThemeRef, Spinner, SpinnerSize, Typography};
+use idea_ui::{
+    tone, typography_kind, variant, AvatarSize, Button, Divider, Icon, IdeaThemeRef, Spinner, SpinnerSize, Tag, Typography,
+};
 use idea_ui_nav::sidebar_pinned;
 use runtime_core::{
     component, memo, rx, stylesheet, ui, AlignItems, Element, FlexDirection, FontWeight,
@@ -120,30 +122,24 @@ stylesheet! {
 }
 
 stylesheet! {
-    Hairline<IdeaThemeRef> {
-        base(t) {
+    /// Where a rule sits in a day/new divider: it takes the row's spare width.
+    RuleSlot<()> {
+        base(_t) {
             flex_grow: 1.0,
-            height: 1.0,
-            background: t.color.border(),
-        }
-        variant warm {
-            #[default]
-            off(_t) {}
-            on(t) { background: t.intent.danger.fg(), height: 2.0 }
+            flex_basis: 0.0,
+            min_width: 0.0,
         }
     }
 }
 
 stylesheet! {
-    NewTag<IdeaThemeRef> {
+    /// The "new" rule: idea-ui's `Divider` has no tone, and this one is the
+    /// danger accent at twice the weight — the one rule here it can't draw.
+    WarmRule<IdeaThemeRef> {
         base(t) {
-            padding_left: 8.0,
-            padding_right: 8.0,
-            padding_top: 1.0,
-            padding_bottom: 1.0,
-            border_radius: 999.0,
-            background: t.intent.danger.solid_bg(),
-            color: t.intent.danger.solid_text(),
+            flex_grow: 1.0,
+            height: 2.0,
+            background: t.intent.danger.fg(),
         }
     }
 }
@@ -271,12 +267,12 @@ pub fn ChannelStage(#[prop(static)] channel: Id) -> Element {
 fn Header(#[prop(static)] channel: Id) -> Element {
     let s = store();
     let ui = s.ui();
+    // Live, not peeked: the header mounts while the channel is still loading
+    // (`Body::Waiting`), and its actions must appear once the info arrives.
     let info = memo(move || head(channel));
-    let kind = info.peek().map(|h| h.kind);
-    let private = kind.is_some_and(|k| k.is_private());
-    let calls = kind.is_some_and(|k| matches!(k, ChannelKind::Direct | ChannelKind::Group));
-    let space = info.peek().and_then(|h| h.space);
-    let people_label = if private { "Profile" } else { "Members" };
+    let private = memo(move || info.get().is_some_and(|h| h.kind.is_private()));
+    let calls = memo(move || info.get().is_some_and(|h| matches!(h.kind, ChannelKind::Direct | ChannelKind::Group)));
+    let space = memo(move || info.get().and_then(|h| h.space));
     ui! {
         view(style = StageHeader()) {
             if !sidebar_pinned(PIN_AT) {
@@ -290,14 +286,10 @@ fn Header(#[prop(static)] channel: Id) -> Element {
                     _ => { Icon(data = HASH, size = 20.0) }
                 }
                 Typography(content = rx!(info.get().map(|h| h.title).unwrap_or_default()), weight = Some(FontWeight::SemiBold), lines = Some(1), kind = typography_kind::BodyLg)
-                match info.get().and_then(|h| h.parent) {
-                    Some((parent, name)) => {
-                        Button(label = format!("in #{name}"), variant = variant::Ghost, tone = tone::Neutral, size = idea_ui::size::Sm, leading_icon = Some(ARROW_LEFT), on_click = {
-                            let (parent, space) = (*parent, space);
-                            cb(move || if let Some(space) = space { go(Place::Channel { space, channel: parent }) })
-                        })
-                    }
-                    None => { runtime_core::fragment(Vec::new()) }
+                if let Some((parent, name)) = info.get().and_then(|h| h.parent) {
+                    Button(label = format!("in #{name}"), variant = variant::Ghost, tone = tone::Neutral, size = idea_ui::size::Sm, leading_icon = Some(ARROW_LEFT), on_click = {
+                        cb(move || if let Some(space) = space.peek() { go(Place::Channel { space, channel: parent }) })
+                    })
                 }
                 if info.get().is_some_and(|h| !h.topic.is_empty()) && runtime_core::current_breakpoint().get().is_at_least(runtime_core::Breakpoint::Md) {
                     view(style = Topic()) {
@@ -309,18 +301,38 @@ fn Header(#[prop(static)] channel: Id) -> Element {
                 }
             }
             view(style = HeaderActions()) {
-                if calls {
+                if calls.get() {
                     Action(icon = PHONE, label = "Start a voice call".to_string(), tone = tone::Primary, on_click = cb(move || crate::calls::join(channel)))
                     Action(icon = VIDEO, label = "Start a video call".to_string(), tone = tone::Primary, on_click = cb(move || crate::calls::join_with_camera(channel)))
                 }
-                if let Some(space) = space {
-                    Action(icon = USER_PLUS, label = "Invite people".to_string(), on_click = cb(move || ui.dialog.set(Some(Dialog::Invite(space)))))
+                if let Some(space) = space.get() {
+                    Action(icon = USER_PLUS, label = "Invite people".to_string(), on_click = {
+                        cb(move || ui.dialog.set(Some(Dialog::Invite(space))))
+                    })
                 }
                 Action(icon = SEARCH, label = "Search".to_string(), selected = rx!(ui.panel.get() == Some(Panel::Search)), on_click = cb(|| toggle_panel(Panel::Search)))
-                Action(icon = USERS, label = people_label.to_string(), selected = rx!(ui.panel.get() == Some(Panel::People)), on_click = cb(|| toggle_panel(Panel::People)))
+                // `Action`'s label is static: the branch swaps it when the kind is known.
+                if private.get() {
+                    Action(icon = USERS, label = "Profile".to_string(), selected = rx!(ui.panel.get() == Some(Panel::People)), on_click = cb(|| toggle_panel(Panel::People)))
+                } else {
+                    Action(icon = USERS, label = "Members".to_string(), selected = rx!(ui.panel.get() == Some(Panel::People)), on_click = cb(|| toggle_panel(Panel::People)))
+                }
             }
         }
     }
+}
+
+/// Where a channel's loaded window stands.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StreamState {
+    /// A page is being fetched.
+    loading: bool,
+    /// There is history before the window.
+    older: bool,
+    /// The window reaches the newest message.
+    present: bool,
+    /// Messages in the window.
+    count: usize,
 }
 
 /// A text channel's (or conversation's) stream and box.
@@ -344,8 +356,8 @@ fn TextBody(#[prop(static)] channel: Id) -> Element {
         memo(move || {
             let loading = s.is_loading(channel);
             s.timeline(channel, |t| match t {
-                None => (true, false, true, 0usize),
-                Some(t) => (loading, t.older, t.present, t.messages.len()),
+                None => StreamState { loading: true, older: false, present: true, count: 0 },
+                Some(t) => StreamState { loading, older: t.older, present: t.present, count: t.messages.len() },
             })
         })
     };
@@ -410,13 +422,13 @@ fn TextBody(#[prop(static)] channel: Id) -> Element {
         view(style = crate::bits::Grow()) {
         scroll_view(style = StreamScroll(), bind = scroller, on_scroll = on_scroll, on_end_reached = on_end, end_reached_threshold = 40.0) {
             view(style = Stream()) {
-                if state.get().1 {
+                if state.get().older {
                     OlderPager(channel = channel)
                 }
-                if !state.get().1 && !state.get().0 {
+                if !state.get().older && !state.get().loading {
                     ChannelWelcome(channel = channel)
                 }
-                if state.get().0 && state.get().3 == 0 {
+                if state.get().loading && state.get().count == 0 {
                     view(style = Older()) { Spinner(size = SpinnerSize::Large) }
                 }
                 for row in rows, key = row_key(&row) {
@@ -428,7 +440,7 @@ fn TextBody(#[prop(static)] channel: Id) -> Element {
                 }
             }
         }
-        if !state.get().2 {
+        if !state.get().present {
             view(style = Float()) {
                 Button(label = "Jump to the present".to_string(), size = idea_ui::size::Sm, on_click = present.clone())
             }
@@ -465,11 +477,16 @@ fn OlderPager(#[prop(static)] channel: Id) -> Element {
     }
 }
 
+/// A stream row's key. A kept key reuses the live row without rebuilding it,
+/// so everything a row takes as a static prop is in its key: a message whose
+/// `continued` flips (the one above it deleted, history prepended) gets a new
+/// row, with or without its author header.
 fn row_key(row: &Row) -> String {
     match row {
         Row::Day { day_start } => format!("d{day_start}"),
         Row::New => "new".to_string(),
-        Row::Message { id, .. } => id.to_string(),
+        Row::Message { id, continued: false } => id.to_string(),
+        Row::Message { id, continued: true } => format!("{id}+"),
     }
 }
 
@@ -479,9 +496,9 @@ fn DayDivider(#[prop(static)] day: i64) -> Element {
     let label = memo(move || day_label(day + 12 * 3_600_000, s.now()));
     ui! {
         view(style = DayRule()) {
-            view(style = Hairline()) {}
+            view(style = RuleSlot()) { Divider() }
             Typography(content = rx!(label.get()), kind = typography_kind::Caption, weight = Some(FontWeight::SemiBold), muted = true)
-            view(style = Hairline()) {}
+            view(style = RuleSlot()) { Divider() }
         }
     }
 }
@@ -490,8 +507,8 @@ fn DayDivider(#[prop(static)] day: i64) -> Element {
 fn NewDivider() -> Element {
     ui! {
         view(style = DayRule()) {
-            view(style = Hairline().warm(HairlineWarm::On)) {}
-            view(style = NewTag()) { Typography(content = "NEW".to_string(), kind = typography_kind::Overline, weight = Some(FontWeight::Bold)) }
+            view(style = WarmRule()) {}
+            Tag(label = "NEW".to_string(), tone = tone::Danger, variant = variant::Filled)
         }
     }
 }
@@ -543,5 +560,22 @@ fn ChannelWelcome(#[prop(static)] channel: Id) -> Element {
             Typography(content = title, kind = typography_kind::H4)
             Typography(content = body, muted = true)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression: a message row keyed by id alone kept its stale author
+    /// header when `continued` changed under a kept key.
+    #[test]
+    fn row_key_changes_when_continued_flips() {
+        let id = Id::from_u128(7);
+        let first = row_key(&Row::Message { id, continued: false });
+        let after = row_key(&Row::Message { id, continued: true });
+        assert_ne!(first, after);
+        assert_eq!(first, row_key(&Row::Message { id, continued: false }));
+        assert_ne!(row_key(&Row::New), row_key(&Row::Day { day_start: 0 }));
     }
 }

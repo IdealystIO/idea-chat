@@ -124,7 +124,7 @@ pub enum Mail {
 }
 
 /// Sends [`Mail`]. `chat-server` provides one — rendering the templates
-/// and sending through SES, or printing to the log in development — so this
+/// and sending through SES or SMTP, or printing to the log in development — so this
 /// crate names neither.
 pub trait Mailer: Send + Sync {
     fn send(&self, mail: Mail) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;

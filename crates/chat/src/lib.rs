@@ -30,14 +30,7 @@ mod store;
 mod theme;
 mod uploads;
 
-use std::cell::Cell;
-
-use runtime_core::{Element, Signal};
-
-thread_local! {
-    /// The theme switch, so the signed-in UI can flip it.
-    pub(crate) static DARK: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
-}
+use runtime_core::Element;
 
 /// Scene extensions: video tiles for calls (web), nothing elsewhere.
 pub fn register_scene_extensions<H: idealyst::SceneHost>(registry: &mut runtime_scene::Registry<H>) {

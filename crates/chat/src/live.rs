@@ -1,18 +1,15 @@
 //! Keeping the live connection up.
 //!
 //! The framework's socket hook connects when mounted and stays closed once
-//! it drops, so reconnecting is re-mounting it: the socket lives under a
-//! `match` keyed on its ticket, and a fresh ticket — fetched after a
+//! it drops, so reconnecting is re-mounting it: the socket lives under an
+//! `if let` keyed on its ticket, and a fresh ticket — fetched after a
 //! backoff — is a fresh socket. A ticket is good for a minute and only for
 //! opening, so every attempt fetches its own.
 //!
-//! The retries are bound to [`LiveLink`]'s life, not to whatever scope is
-//! ambient when they are scheduled. A failed ticket is answered from an
-//! async callback, which has no reactive scope at all — `after_ms_scoped`
-//! there is a silent no-op — and a restart is scheduled from inside the
-//! dying socket's status effect, whose next run cancels what it scheduled.
-//! Either way one outage longer than an attempt stopped reconnection for
-//! good, until a reload.
+//! Retries are anchored to [`LiveLink`]'s life through a [`ScopeAlive`]
+//! taken in its body, and their timers are detached: they are scheduled
+//! from async replies and from the dying socket's own effect, neither of
+//! which is a scope that would keep them running.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -21,8 +18,7 @@ use chat_model::Id;
 use runtime_core::{component, effect, signal, ui, Element, ScopeAlive, Signal};
 use server::SocketStatus;
 
-use crate::platform;
-use crate::store::{store, Conn};
+use crate::store::store;
 
 /// How often an open connection says it is still there.
 const PING_MS: i32 = 25_000;
@@ -79,11 +75,8 @@ pub fn LiveLink(#[prop(static)] device: Option<Id>) -> Element {
     tick_forever();
 
     ui! {
-        match ticket.get() {
-            Some((t, attempt)) => {
-                Socket(ticket = t.clone(), attempt = *attempt, restart = restart.clone(), failures = failures.clone())
-            }
-            None => { runtime_core::fragment(Vec::new()) }
+        if let Some((t, attempt)) = ticket.get() {
+            Socket(ticket = t, attempt = attempt, restart = restart.clone(), failures = failures.clone())
         }
     }
 }
@@ -92,8 +85,8 @@ pub fn LiveLink(#[prop(static)] device: Option<Id>) -> Element {
 fn Socket(
     #[prop(static)] ticket: String,
     #[prop(static)] attempt: u64,
-    #[prop(static, default = Rc::new(|_| {}) as Rc<dyn Fn(u64)>)] restart: Rc<dyn Fn(u64)>,
-    #[prop(static, default = Rc::new(Cell::new(0)))] failures: Rc<Cell<u32>>,
+    #[prop(required)] restart: Rc<dyn Fn(u64)>,
+    #[prop(required)] failures: Rc<Cell<u32>>,
 ) -> Element {
     let s = store();
     let sock = chat_api::live::live(ticket);
@@ -127,8 +120,6 @@ fn Socket(
             }
         });
     }
-    let _ = platform::visible;
-    let _ = Conn::Open;
     runtime_core::fragment(Vec::new())
 }
 
