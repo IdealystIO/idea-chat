@@ -287,6 +287,28 @@ pub async fn update_role(space: Id, role: Id, name: String, permissions: Permiss
     Ok(())
 }
 
+/// Move a role to `position` on the ladder (lower is more senior). A swap is
+/// two calls, since two roles may share a position.
+#[server]
+pub async fn move_role(space: Id, role: Id, position: i32, user: Auth<Principal>) -> Answer<()> {
+    use chat_model::perms;
+
+    use crate::srv::{app, db, forbidden};
+    let (me, s) = body::member(&user.0, space).await?;
+    if !s.roles.contains_key(&role) {
+        return Err(forbidden("That role doesn't exist."));
+    }
+    if !perms::can_edit_role(&s, me, role) {
+        return Err(forbidden("You can't move a role above your own."));
+    }
+    if !perms::reaches_role(&s, me, position) {
+        return Err(forbidden("You can't move a role to or above your own rank."));
+    }
+    app().db.set_role_position(space, role, position).await.map_err(db)?;
+    body::publish_roles(space).await;
+    Ok(())
+}
+
 /// Delete a role; everyone holding it drops it.
 #[server]
 pub async fn delete_role(space: Id, role: Id, user: Auth<Principal>) -> Answer<()> {

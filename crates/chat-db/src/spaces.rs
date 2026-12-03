@@ -314,6 +314,20 @@ impl Db {
         Ok(())
     }
 
+    /// Move a role to `position` on the ladder (lower is more senior). Two
+    /// roles may share a position, so a swap is two calls.
+    pub async fn set_role_position(&self, space: Id, role: Id, position: i32) -> Result<()> {
+        sqlx::query(
+            "UPDATE space_roles SET position = $3 WHERE space_id = $1 AND role_id = $2",
+        )
+            .bind(space)
+            .bind(role)
+            .bind(position)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Delete a role: every member holding it drops it. Channel masks are
     /// permission bits, not role names, so they are untouched — a mask a
     /// deleted role used simply becomes one nobody covers.

@@ -205,6 +205,13 @@ async fn roles_are_created_named_and_deleted_with_their_holders() {
     db.update_role(space.id, role.id, "Mod Two", Permission::ManageMembers.bit(), None, true).await.unwrap();
     assert_eq!(db.space(space.id).await.unwrap().roles.get(&role.id).unwrap().colour, None, "None clears it");
 
+    db.set_role_position(space.id, role.id, 2).await.unwrap();
+    assert_eq!(
+        db.space(space.id).await.unwrap().roles.get(&role.id).unwrap().position,
+        2,
+        "the position the caller sends is the position stored"
+    );
+
     db.delete_role(space.id, role.id).await.unwrap();
     let after = db.space(space.id).await.unwrap();
     assert_eq!(db.role_ids(space.id, bob).await.unwrap(), Some(Vec::<Id>::new()));
