@@ -147,11 +147,14 @@ pub async fn verify_email(email: String, code: String) -> Answer<Session> {
     let Some(account) = a.db.account_by_email(email.trim()).await.map_err(db)? else {
         return Err(fail(ApiError::invalid("code", "That code isn't right.")));
     };
-    if !account.verified {
-        match a.db.check_code(account.id(), CodePurpose::Verify, &code).await.map_err(db)? {
-            CodeCheck::Ok => a.db.mark_verified(account.id()).await.map_err(db)?,
-            other => return Err(body::code_failure(other)),
-        }
+    // A session is only ever issued against a code: an account that is already verified has none to present, and
+    // answering it with a session would sign anybody in who knows the address.
+    if account.verified {
+        return Err(fail(ApiError::invalid("code", "That code isn't right.")));
+    }
+    match a.db.check_code(account.id(), CodePurpose::Verify, &code).await.map_err(db)? {
+        CodeCheck::Ok => a.db.mark_verified(account.id()).await.map_err(db)?,
+        other => return Err(body::code_failure(other)),
     }
     let account = a.db.account(account.id()).await.map_err(db)?;
     body::start(&account).await
