@@ -80,7 +80,7 @@ call sites outside `perms.rs`.
 | EditOwnMessage | 2 | Edit your own message | `perms::can_edit_message` at `messages.rs::edit` |
 | DeleteOwnMessage | 3 | Delete your own message | `perms::can_delete_message` at `messages.rs::delete`; the client hides the control with the same call |
 | DeleteOthersMessage | 4 | Delete someone else's | the second clause of `can_delete_message` |
-| ManagePins | 5 | Pin and unpin | **not enforced: idea-chat has no pin endpoint to gate** |
+| ManagePins | 5 | Pin and unpin | `can_at` at the message's channel in `messages.rs::pin` and `unpin` |
 | AddReaction | 6 | React | `messages.rs::react` via `can_at` |
 | MentionEveryone | 7 | `@everyone` | `messages.rs::send` drops the flag unless held |
 | AttachFile | 8 | Attach a file | `messages.rs::send` via `can_at` |
@@ -101,7 +101,7 @@ call sites outside `perms.rs`.
 | TimeoutMembers | 23 | Time a member out | `perms::can_timeout` at `timeout_member`; the effect is enforced in `send` and `update_call` |
 | IsAdmin | 63 | Everything | `perms::expand`; exempt from channel overwrites; the roster lists tag holders first |
 
-Three bits are defined and deliberately unchecked: `ManagePins`, `VoiceForceMute`
+Two bits are defined and deliberately unchecked: `VoiceForceMute`
 and `VoiceMoveMember`. The server has no act to put a check on, and a gate on a
 control that does not exist would be a fake one.
 
@@ -126,6 +126,16 @@ A thread is judged by its parent's masks and overwrites, with the thread's own a
 Acts taken at a channel (react, attach, embed, join a call, speak, video, share) go through
 `perms::can_at`, which uses the set at the channel; space-wide acts (invites, roles, settings)
 use the plain `effective` set.
+
+## Pin verbs (`chat-api/src/messages.rs`)
+
+- `pin(message)` / `unpin(message)`: read access to the channel (not archived) plus `ManagePins` there. `pin` refuses once the
+  channel holds `PINS_MAX` (50) pins.
+- `pins(channel)`: the channel's pinned messages, newest pin first. Read access only.
+- `pin_count(channel)`: how many there are. Read access only.
+- There is no live event: a client lists pins when it needs them.
+
+The gates are tested as pure functions in `chat-api/tests/pin_verbs.rs`.
 
 ## Live delivery
 
@@ -216,7 +226,7 @@ the baseline or overwrites, or to ban or time out**.
 
 ## Not done
 
-- Pins, force-mute and move-member have nothing to gate (above).
+- Force-mute and move-member have nothing to gate (above).
 - There is no overwrite for the everyone baseline itself, only per role: "only Moderators post
   in #announcements" works in a space whose baseline lacks `SendMessage`, not in an ordinary one.
 - No client screens for roles, the baseline, overwrites, ban or timeout; the
