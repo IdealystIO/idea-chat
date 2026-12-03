@@ -13,6 +13,7 @@
 //! services on localhost and prints emails instead of sending them.
 
 mod mail;
+mod smtp;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -46,8 +47,13 @@ struct Config {
     /// `REDIS_URL`: sessions, rate limits and cross-instance fan-out. Unset:
     /// all three in memory, for a single instance.
     redis_url: Option<String>,
-    /// `CHAT_MAILER`: `log` (default) or `ses`.
+    /// `CHAT_MAILER`: `log` (default), `ses` or `smtp`.
     mailer: mail::Delivery,
+    /// With `CHAT_MAILER=smtp`: `CHAT_SMTP_HOST` (default `smtp.gmail.com`),
+    /// `CHAT_SMTP_PORT` (default 587, STARTTLS; 465 means implicit TLS),
+    /// `CHAT_SMTP_USER` and `CHAT_SMTP_PASSWORD_FILE` (the file holding the
+    /// app password, required; it is read, trimmed and never logged).
+    smtp: bool,
     /// `CHAT_MAIL_FROM`.
     mail_from: String,
     /// `S3_ENDPOINT` (unset: AWS), `S3_PUBLIC_ENDPOINT` (how clients reach
@@ -110,10 +116,11 @@ impl Config {
             database_url: env("DATABASE_URL").unwrap_or_else(|| "postgres://postgres:dev@localhost:55433/chat".into()),
             redis_url: env("REDIS_URL"),
             mailer: match env("CHAT_MAILER").as_deref() {
-                Some("ses") => mail::Delivery::Send,
+                Some("ses") | Some("smtp") => mail::Delivery::Send,
                 Some("log") | None => mail::Delivery::Log,
-                Some(other) => panic!("CHAT_MAILER is `log` or `ses`, not `{other}`"),
+                Some(other) => panic!("CHAT_MAILER is `log`, `ses` or `smtp`, not `{other}`"),
             },
+            smtp: env("CHAT_MAILER").as_deref() == Some("smtp"),
             mail_from: env("CHAT_MAIL_FROM").unwrap_or_else(|| "Idea Chat <no-reply@localhost>".into()),
             s3_endpoint: env("S3_ENDPOINT").or_else(|| Some("http://localhost:59000".into())).filter(|e| e != "aws"),
             s3_public_endpoint: env("S3_PUBLIC_ENDPOINT"),
@@ -338,7 +345,11 @@ async fn main() {
     server_kit::install_middleware(server_kit::csrf_guard([cfg.public_url.clone()]));
 
     if cfg.mailer == mail::Delivery::Send {
-        email::configure(email::SesProvider::from_env().await);
+        if cfg.smtp {
+            email::configure(smtp::SmtpProvider::from_env().unwrap_or_else(|e| panic!("[chat] {e}")));
+        } else {
+            email::configure(email::SesProvider::from_env().await);
+        }
     }
     let from = mailbox(&cfg.mail_from);
 
@@ -387,7 +398,11 @@ async fn main() {
     }
 
     println!("  app    → {}", cfg.public_url);
-    println!("  mail   → {}", if cfg.mailer == mail::Delivery::Log { "printed here" } else { "SES" });
+    println!("  mail   → {}", match cfg.mailer {
+        mail::Delivery::Log => "printed here".to_string(),
+        mail::Delivery::Send if cfg.smtp => "SMTP".to_string(),
+        mail::Delivery::Send => "SES".to_string(),
+    });
     let listener = tokio::net::TcpListener::bind(cfg.bind).await.expect("bind CHAT_BIND");
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.expect("serve");
 }
