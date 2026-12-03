@@ -37,6 +37,21 @@ pub enum Scope {
 /// The most emoji kinds on one message.
 pub const REACTION_KINDS: i64 = 20;
 
+/// The most pins on one channel.
+pub const PINS_MAX: i64 = 50;
+
+/// Whether a channel can take one more pin.
+pub fn pin_room(current: i64) -> bool {
+    current < PINS_MAX
+}
+
+/// The order a channel's pins list comes back in: newest pin first.
+pub fn pin_order(pinned: &[(Id, i64)]) -> Vec<Id> {
+    let mut v = pinned.to_vec();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.into_iter().map(|(m, _at)| m).collect()
+}
+
 /// A page of a channel's history.
 #[server]
 pub async fn history(channel: Id, window: Window, user: Auth<Principal>) -> Answer<Page> {
@@ -134,8 +149,22 @@ pub async fn send(
     let people = a.db.users(&audience).await.map_err(db)?;
     let mut resolved = chat_model::text::resolve_mentions(&text, |h| {
         people.iter().find(|u| u.handle.eq_ignore_ascii_case(h)).map(|u| u.id)
+    // A role name resolves only when the sender may ping that role: a
+    // mentionable role for anyone who can read the channel, otherwise only
+    // for a holder of MentionEveryone. A refused role mention stays plain
+    // text in the body, like an unknown handle.
+    }, |w| match &space {
+        Some(s) => s.roles.values().find(|r|
+            r.name.eq_ignore_ascii_case(w) && chat_model::perms::can_mention_role(&s, me, r.id)
+        ).map(|r| r.id),
+        None => None,
     });
     resolved.mentions.retain(|m| audience.contains(m));
+    // A forged role token names nothing the sender can ping.
+    resolved.roles.retain(|r| match &space {
+        Some(s) => chat_model::perms::can_mention_role(&s, me, *r),
+        None => false,
+    });
     // `@everyone` needs the MentionEveryone permission.
     let everyone = resolved.everyone
         && match &space {
@@ -157,6 +186,7 @@ pub async fn send(
             reply_to,
             mentions: resolved.mentions,
             everyone,
+            mention_roles: resolved.roles,
             attachments,
         })
         .await
@@ -203,12 +233,21 @@ pub async fn edit(id: Id, body: String, user: Auth<Principal>) -> Answer<Message
         None => c.members.clone(),
     };
     let people = a.db.users(&audience).await.map_err(db)?;
-    let resolved = chat_model::text::resolve_mentions(&text, |h| {
+    let mut resolved = chat_model::text::resolve_mentions(&text, |h| {
         people.iter().find(|u| u.handle.eq_ignore_ascii_case(h)).map(|u| u.id)
+    // An edit cannot newly add a role mention: like `@everyone`, only a role
+    // the original message already named resolves here, and it keeps the
+    // original's role mentions whatever the honour rule now says.
+    }, |w| match &space {
+        Some(s) => s.roles.values().find(|r|
+            r.name.eq_ignore_ascii_case(w) && m.mention_roles.contains(&r.id)
+        ).map(|r| r.id),
+        None => None,
     });
+    resolved.roles = m.mention_roles;
     // An edit cannot newly ping everyone; it keeps what the original had.
     let everyone = resolved.everyone && m.mentions_everyone;
-    let edited = a.db.edit_message(id, &resolved.body, &resolved.mentions, everyone).await.map_err(db)?;
+    let edited = a.db.edit_message(id, &resolved.body, &resolved.mentions, everyone, &resolved.roles).await.map_err(db)?;
     a.bus.publish(vec![channel_topic(&c).await?], Event::MessageEdited { message: edited.clone() }).await;
     Ok(edited)
 }
@@ -266,6 +305,71 @@ pub async fn react(id: Id, emoji: String, add: bool, user: Auth<Principal>) -> A
             .await;
     }
     Ok(())
+}
+
+/// Pin a message.
+#[server(tags(limit = "60/min"))]
+pub async fn pin(id: Id, user: Auth<Principal>) -> Answer<()> {
+    use crate::channels::body::open;
+    use crate::srv::{app, db, forbidden};
+    let a = app();
+    let m = a.db.message(id).await.map_err(db)?;
+    let (me, c, access, space) = open(&user.0, m.channel).await?;
+    if !access.can_read() || c.archived {
+        return Err(forbidden("You can't pin here."));
+    }
+    if !chat_model::perms::can_at(&c, space.as_ref(), me, chat_model::perms::Permission::ManagePins) {
+        return Err(forbidden("You can't pin here."));
+    }
+    if !pin_room(a.db.pin_count(m.channel).await.map_err(db)?) {
+        return Err(forbidden("This channel has all the pins it can take."));
+    }
+    a.db.pin(id, me).await.map_err(db)?;
+    Ok(())
+}
+
+/// Take a pin back.
+#[server(tags(limit = "60/min"))]
+pub async fn unpin(id: Id, user: Auth<Principal>) -> Answer<()> {
+    use crate::channels::body::open;
+    use crate::srv::{app, db, forbidden};
+    let a = app();
+    let m = a.db.message(id).await.map_err(db)?;
+    let (me, c, access, space) = open(&user.0, m.channel).await?;
+    if !access.can_read() || c.archived {
+        return Err(forbidden("You can't pin here."));
+    }
+    if !chat_model::perms::can_at(&c, space.as_ref(), me, chat_model::perms::Permission::ManagePins) {
+        return Err(forbidden("You can't pin here."));
+    }
+    a.db.unpin(id).await.map_err(db)?;
+    Ok(())
+}
+
+/// The pinned messages of a channel, newest pin first.
+#[server(tags(limit = "60/min"))]
+pub async fn pins(channel: Id, user: Auth<Principal>) -> Answer<Vec<Message>> {
+    use crate::channels::body::open;
+    use crate::srv::{app, db, forbidden};
+    let a = app();
+    let (_, _, access, _) = open(&user.0, channel).await?;
+    if !access.can_read() {
+        return Err(forbidden("You can't read these pins."));
+    }
+    a.db.pins_of(channel).await.map_err(db)
+}
+
+/// How many pins a channel has.
+#[server(tags(limit = "60/min"))]
+pub async fn pin_count(channel: Id, user: Auth<Principal>) -> Answer<i64> {
+    use crate::channels::body::open;
+    use crate::srv::{app, db, forbidden};
+    let a = app();
+    let (_, _, access, _) = open(&user.0, channel).await?;
+    if !access.can_read() {
+        return Err(forbidden("You can't read these pins."));
+    }
+    a.db.pin_count(channel).await.map_err(db)
 }
 
 /// Mark a channel read up to a message.

@@ -19,6 +19,8 @@ pub struct NewMessage {
     pub reply_to: Option<Id>,
     pub mentions: Vec<Id>,
     pub everyone: bool,
+    /// Roles the body named, already honoured at the sender.
+    pub mention_roles: Vec<Id>,
     /// Uploads by the author to attach, in order.
     pub attachments: Vec<Id>,
 }
@@ -61,13 +63,14 @@ struct MessageRow {
     reply_to: Option<Id>,
     mentions: Vec<Id>,
     mentions_everyone: bool,
+    mention_roles: Vec<Id>,
     thread_id: Option<Id>,
     created_at: OffsetDateTime,
     edited_at: Option<OffsetDateTime>,
 }
 
 const MESSAGE_COLS: &str = "id, channel_id, author_id, kind, detail, body, reply_to, mentions, mentions_everyone, \
-                            thread_id, created_at, edited_at";
+                            mention_roles, thread_id, created_at, edited_at";
 
 fn kind_parts(kind: &MessageKind) -> (&'static str, Option<serde_json::Value>) {
     match kind {
@@ -182,6 +185,7 @@ impl Db {
                 body: r.body,
                 mentions: r.mentions,
                 mentions_everyone: r.mentions_everyone,
+                mention_roles: r.mention_roles,
                 at: millis(r.created_at),
                 edited_at: opt_millis(r.edited_at),
             })
@@ -206,8 +210,8 @@ impl Db {
         let id = crate::new_id();
         let (kind, detail) = kind_parts(&new.kind);
         sqlx::query(
-            "INSERT INTO messages (id, channel_id, author_id, kind, detail, body, reply_to, mentions, mentions_everyone) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            "INSERT INTO messages (id, channel_id, author_id, kind, detail, body, reply_to, mentions, mentions_everyone, \
+             mention_roles) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(id)
         .bind(new.channel)
@@ -218,6 +222,7 @@ impl Db {
         .bind(new.reply_to)
         .bind(&new.mentions)
         .bind(new.everyone)
+        .bind(&new.mention_roles)
         .execute(&mut *tx)
         .await?;
         for (position, upload) in new.attachments.iter().enumerate() {
@@ -288,7 +293,7 @@ impl Db {
                 .collect::<Vec<Id>>()
         } else {
             // Named people, if they are in the space.
-            sqlx::query_scalar(
+            let named: Vec<Id> = sqlx::query_scalar(
                 "SELECT user_id FROM space_members WHERE space_id = $1 AND user_id = ANY($2) AND user_id <> $3",
             )
             .bind(space)
@@ -296,6 +301,26 @@ impl Db {
             .bind(new.author)
             .fetch_all(&mut *tx)
             .await?
+            ;
+            // Holders of a honoured role, if the message named one: a role
+            // mention reaches whoever holds the role when they read it.
+            let holders: Vec<Id> = if new.mention_roles.is_empty() {
+                Vec::new()
+            } else {
+                sqlx::query_scalar(
+                    "SELECT user_id FROM space_members WHERE space_id = $1 AND user_id <> $2 \
+                     AND $3::uuid[] && role_ids",
+                )
+                .bind(space)
+                .bind(new.author)
+                .bind(&new.mention_roles)
+                .fetch_all(&mut *tx)
+                .await?
+            };
+            let mut all: Vec<Id> = named.iter().chain(holders.iter()).map(|u| *u).collect();
+            all.sort();
+            all.dedup();
+            all
         };
         if !notified.is_empty() {
             sqlx::query(
@@ -378,14 +403,15 @@ impl Db {
         Ok(Page { messages: before.messages, older: before.older, present: after.present })
     }
 
-    pub async fn edit_message(&self, id: Id, body: &str, mentions: &[Id], everyone: bool) -> Result<Message> {
+    pub async fn edit_message(&self, id: Id, body: &str, mentions: &[Id], everyone: bool, mention_roles: &[Id]) -> Result<Message> {
         sqlx::query(
-            "UPDATE messages SET body = $2, mentions = $3, mentions_everyone = $4, edited_at = now() WHERE id = $1",
+            "UPDATE messages SET body = $2, mentions = $3, mentions_everyone = $4, mention_roles = $5, edited_at = now() WHERE id = $1",
         )
         .bind(id)
         .bind(body)
         .bind(mentions)
         .bind(everyone)
+        .bind(mention_roles)
         .execute(&self.pool)
         .await?;
         self.message(id).await
@@ -436,6 +462,53 @@ impl Db {
     pub async fn reaction_kinds(&self, message: Id) -> Result<i64> {
         Ok(sqlx::query_scalar("SELECT count(DISTINCT emoji) FROM reactions WHERE message_id = $1")
             .bind(message)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    /// Pin a message, for `by`. Returns whether the pin was newly added.
+    pub async fn pin(&self, message: Id, by: Id) -> Result<bool> {
+        let channel = sqlx::query_scalar::<_, Id>("SELECT channel_id FROM messages WHERE id = $1")
+            .bind(message)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(Error::NotFound)?;
+        let done = sqlx::query(
+            "INSERT INTO pins (message_id, channel_id, pinned_by) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        )
+        .bind(message)
+        .bind(channel)
+        .bind(by)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Take a pin back. Returns whether anything changed.
+    pub async fn unpin(&self, message: Id) -> Result<bool> {
+        Ok(sqlx::query("DELETE FROM pins WHERE message_id = $1")
+            .bind(message)
+            .execute(&self.pool)
+            .await?
+            .rows_affected()
+            > 0)
+    }
+
+    /// The pinned messages of a channel, newest pin first.
+    pub async fn pins_of(&self, channel: Id) -> Result<Vec<Message>> {
+        let rows: Vec<MessageRow> = sqlx::query_as(&format!(
+            "SELECT {MESSAGE_COLS} FROM messages WHERE channel_id = $1 AND id IN (SELECT message_id FROM pins WHERE channel_id = $1) ORDER BY (SELECT pinned_at FROM pins WHERE message_id = messages.id) DESC"
+        ))
+        .bind(channel)
+        .fetch_all(&self.pool)
+        .await?;
+        self.hydrate(rows).await
+    }
+
+    /// How many pins a channel has, to cap them.
+    pub async fn pin_count(&self, channel: Id) -> Result<i64> {
+        Ok(sqlx::query_scalar("SELECT count(*) FROM pins WHERE channel_id = $1")
+            .bind(channel)
             .fetch_one(&self.pool)
             .await?)
     }

@@ -10,9 +10,12 @@
 //!
 //! Everything is configured from the environment; see [`Config`]. With no
 //! environment at all it runs against `deploy/chat/docker-compose.yml`'s
-//! services on localhost and prints emails instead of sending them.
+//! services on localhost and prints emails instead of sending them. GIF
+//! search reads its own `CHAT_GIPHY_KEY` / `CHAT_GIPHY_KEY_FILE` (see
+//! `chat_api`'s `gifs` module); with neither set, search is not configured.
 
 mod mail;
+mod smtp;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -46,8 +49,13 @@ struct Config {
     /// `REDIS_URL`: sessions, rate limits and cross-instance fan-out. Unset:
     /// all three in memory, for a single instance.
     redis_url: Option<String>,
-    /// `CHAT_MAILER`: `log` (default) or `ses`.
+    /// `CHAT_MAILER`: `log` (default), `ses` or `smtp`.
     mailer: mail::Delivery,
+    /// With `CHAT_MAILER=smtp`: `CHAT_SMTP_HOST` (default `smtp.gmail.com`),
+    /// `CHAT_SMTP_PORT` (default 587, STARTTLS; 465 means implicit TLS),
+    /// `CHAT_SMTP_USER` and `CHAT_SMTP_PASSWORD_FILE` (the file holding the
+    /// app password, required; it is read, trimmed and never logged).
+    smtp: bool,
     /// `CHAT_MAIL_FROM`.
     mail_from: String,
     /// `S3_ENDPOINT` (unset: AWS), `S3_PUBLIC_ENDPOINT` (how clients reach
@@ -59,7 +67,11 @@ struct Config {
     /// `CALL_RELAY_BIND`, `CALL_RELAY_PUBLIC_URL`, `CALL_RELAY_HOSTS` (names
     /// for a self-signed certificate), `CALL_RELAY_CERT` / `CALL_RELAY_KEY`
     /// (PEM files for a CA-signed one).
-    relay_bind: SocketAddr,
+    /// Unset `CALL_RELAY_BIND` is `[::]:8798` — dual-stack, since a browser
+    /// resolves `localhost` to `::1` first and does not fall back to IPv4 for
+    /// WebTransport — tried before `0.0.0.0:8798` on a machine without IPv6;
+    /// a set value is used exactly, with no fallback.
+    relay_bind: Vec<SocketAddr>,
     relay_public_url: String,
     relay_hosts: Vec<String>,
     relay_cert: Option<(PathBuf, PathBuf)>,
@@ -106,16 +118,17 @@ impl Config {
             database_url: env("DATABASE_URL").unwrap_or_else(|| "postgres://postgres:dev@localhost:55433/chat".into()),
             redis_url: env("REDIS_URL"),
             mailer: match env("CHAT_MAILER").as_deref() {
-                Some("ses") => mail::Delivery::Send,
+                Some("ses") | Some("smtp") => mail::Delivery::Send,
                 Some("log") | None => mail::Delivery::Log,
-                Some(other) => panic!("CHAT_MAILER is `log` or `ses`, not `{other}`"),
+                Some(other) => panic!("CHAT_MAILER is `log`, `ses` or `smtp`, not `{other}`"),
             },
+            smtp: env("CHAT_MAILER").as_deref() == Some("smtp"),
             mail_from: env("CHAT_MAIL_FROM").unwrap_or_else(|| "Idea Chat <no-reply@localhost>".into()),
             s3_endpoint: env("S3_ENDPOINT").or_else(|| Some("http://localhost:59000".into())).filter(|e| e != "aws"),
             s3_public_endpoint: env("S3_PUBLIC_ENDPOINT"),
             s3_bucket: env("S3_BUCKET").unwrap_or_else(|| "idea-chat".into()),
             s3_region: env("S3_REGION").unwrap_or_else(|| "us-east-1".into()),
-            relay_bind: env("CALL_RELAY_BIND").unwrap_or_else(|| "0.0.0.0:8798".into()).parse().expect("CALL_RELAY_BIND is host:port"),
+            relay_bind: relay_bind_candidates(env("CALL_RELAY_BIND").as_deref()).unwrap_or_else(|e| panic!("{e}")),
             relay_public_url: env("CALL_RELAY_PUBLIC_URL").unwrap_or_else(|| "https://localhost:8798/".into()),
             relay_hosts: env("CALL_RELAY_HOSTS")
                 .unwrap_or_else(|| "localhost,127.0.0.1".into())
@@ -172,8 +185,24 @@ fn start_relay(cfg: &Config) -> (String, Option<Arc<dyn Fn(String) + Send + Sync
         }
     };
     let hash = if cfg.relay_cert.is_some() { String::new() } else { identity.hash_hex() };
-    match datagram::Listener::bind(cfg.relay_bind, &identity) {
-        Ok(listener) => {
+    let mut bound = None;
+    let mut last_err = None;
+    for &addr in &cfg.relay_bind {
+        match datagram::Listener::bind(addr, &identity) {
+            Ok(listener) => {
+                bound = Some((addr, listener));
+                break;
+            }
+            Err(e) => {
+                if cfg.relay_bind.len() > 1 {
+                    println!("  relay  → could not bind udp {addr}: {e:?}, trying the next");
+                }
+                last_err = Some((addr, e));
+            }
+        }
+    }
+    match bound {
+        Some((addr, listener)) => {
             let handle = call_relay::spawn(
                 listener,
                 call_relay::Config {
@@ -182,7 +211,7 @@ fn start_relay(cfg: &Config) -> (String, Option<Arc<dyn Fn(String) + Send + Sync
                     ..Default::default()
                 },
             );
-            println!("  relay  → {} (udp {})", cfg.relay_public_url, cfg.relay_bind);
+            println!("  relay  → {} (udp {})", cfg.relay_public_url, addr);
             let handle = Arc::new(handle);
             let revoke: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |token: String| {
                 let handle = handle.clone();
@@ -194,10 +223,25 @@ fn start_relay(cfg: &Config) -> (String, Option<Arc<dyn Fn(String) + Send + Sync
             });
             (hash, Some(revoke))
         }
-        Err(e) => {
-            eprintln!("[chat] the call relay could not bind {}: {e:?} — calls will not connect", cfg.relay_bind);
+        None => {
+            let (addr, e) = last_err.unwrap();
+            eprintln!("[chat] the call relay could not bind {addr}: {e:?} — calls will not connect");
             (hash, None)
         }
+    }
+}
+
+/// Where the relay listens: the candidates in order to try. Unset names the
+/// dual-stack default first, then IPv4 alone for a machine without IPv6; a set
+/// value is exactly that, with no fallback. An error sentence names the
+/// variable.
+fn relay_bind_candidates(env: Option<&str>) -> Result<Vec<SocketAddr>, String> {
+    match env {
+        None => Ok(vec!["[::]:8798".parse().unwrap(), "0.0.0.0:8798".parse().unwrap()]),
+        Some(v) => v
+            .parse::<SocketAddr>()
+            .map(|a| vec![a])
+            .map_err(|_| "CALL_RELAY_BIND is host:port".to_string()),
     }
 }
 
@@ -303,7 +347,11 @@ async fn main() {
     server_kit::install_middleware(server_kit::csrf_guard([cfg.public_url.clone()]));
 
     if cfg.mailer == mail::Delivery::Send {
-        email::configure(email::SesProvider::from_env().await);
+        if cfg.smtp {
+            email::configure(smtp::SmtpProvider::from_env().unwrap_or_else(|e| panic!("[chat] {e}")));
+        } else {
+            email::configure(email::SesProvider::from_env().await);
+        }
     }
     let from = mailbox(&cfg.mail_from);
 
@@ -352,7 +400,11 @@ async fn main() {
     }
 
     println!("  app    → {}", cfg.public_url);
-    println!("  mail   → {}", if cfg.mailer == mail::Delivery::Log { "printed here" } else { "SES" });
+    println!("  mail   → {}", match cfg.mailer {
+        mail::Delivery::Log => "printed here".to_string(),
+        mail::Delivery::Send if cfg.smtp => "SMTP".to_string(),
+        mail::Delivery::Send => "SES".to_string(),
+    });
     let listener = tokio::net::TcpListener::bind(cfg.bind).await.expect("bind CHAT_BIND");
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.expect("serve");
 }
@@ -369,4 +421,27 @@ fn sessions_of(store: impl cache::Cache + 'static, cfg: &Config) -> server_kit::
         .cookie(move |c| c.secure(secure))
         .ttl(Duration::from_secs(60 * 60 * 24 * 30))
         .sliding()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relay_bind_candidates;
+
+    #[test]
+    fn unset_names_dual_stack_first_then_ipv4() {
+        let c = relay_bind_candidates(None).unwrap();
+        assert_eq!(c, vec!["[::]:8798".parse().unwrap(), "0.0.0.0:8798".parse().unwrap()]);
+    }
+
+    #[test]
+    fn a_set_value_is_used_exactly() {
+        let c = relay_bind_candidates(Some("127.0.0.1:8799")).unwrap();
+        assert_eq!(c, vec!["127.0.0.1:8799".parse().unwrap()]);
+    }
+
+    #[test]
+    fn an_invalid_value_names_the_variable() {
+        let e = relay_bind_candidates(Some("nope")).unwrap_err();
+        assert_eq!(e, "CALL_RELAY_BIND is host:port");
+    }
 }

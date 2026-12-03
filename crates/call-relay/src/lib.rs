@@ -313,8 +313,7 @@ async fn admit(state: Shared, request: Request) {
             .collect();
         (id, room_of(&st, id), names)
     };
-    let who = grant.as_ref().map(|g| format!(" as {} (sends {})", g.user, g.send.to_code())).unwrap_or_default();
-    println!("[relay] #{id} joined room {:?} from {from}{who}", connect.room);
+    println!("{}", join_line(from, &connect.room, grant.as_ref().map(|g| g.user.as_str())));
     let _ = link.control(&FromRelay::You(id).to_text()).await;
     let joined = FromRelay::Joined(id).to_text();
     for other in &others {
@@ -330,14 +329,27 @@ async fn admit(state: Shared, request: Request) {
             let _ = other.control(&named).await;
         }
     }
-    serve_peer(state, id, link).await;
+    serve_peer(state, id, link, from).await;
+}
+
+/// What the relay says when it lets someone in: same shape as the refusal line.
+fn join_line(addr: std::net::SocketAddr, room: &str, user: Option<&str>) -> String {
+    match user {
+        Some(u) => format!("[relay] {addr}: joined room {room} as {u}"),
+        None => format!("[relay] {addr}: joined room {room}"),
+    }
+}
+
+/// What the relay says when one leaves.
+fn leave_line(addr: std::net::SocketAddr, room: &str) -> String {
+    format!("[relay] {addr}: left room {room}")
 }
 
 fn expires(g: &Grant) -> String {
     FromRelay::Expires { secs: g.expires_ms.saturating_sub(now_ms()) / 1000 }.to_text()
 }
 
-async fn serve_peer(state: Shared, id: u32, link: Link) {
+async fn serve_peer(state: Shared, id: u32, link: Link, from: std::net::SocketAddr) {
     // Counted and reported every few seconds rather than logged one by one: a
     // voice call is fifty datagrams a second per person.
     let (mut count, mut dropped, mut since) = (0u64, 0u64, std::time::Instant::now());
@@ -448,19 +460,20 @@ async fn serve_peer(state: Shared, id: u32, link: Link) {
             Event::Closed => break,
         }
     }
-    let others = {
+    let (room, others) = {
         let mut st = state.lock().unwrap();
         let others = room_of(&st, id);
+        let room = st.peers.get(&id).map(|p| p.room.clone()).unwrap_or_default();
         st.peers.remove(&id);
         st.arrivals.left(id);
         st.uplink.remove(&id);
-        others
+        (room, others)
     };
     let left = FromRelay::Left(id).to_text();
     for other in others {
         let _ = other.control(&left).await;
     }
-    println!("[relay] #{id} left");
+    println!("{}", leave_line(from, &room));
 }
 
 /// What a throttling relay makes of a client's message to the room, before
@@ -552,5 +565,28 @@ async fn expire(state: Shared, grace: Duration) {
             println!("[relay] #{id}: grant expired, closing");
             link.close(401, "grant expired");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{join_line, leave_line};
+
+    #[test]
+    fn join_line_names_the_peer_room_and_user() {
+        let addr = "[2001:db8::1]:56789".parse().unwrap();
+        assert_eq!(join_line(addr, "room1", Some("alice")), "[relay] [2001:db8::1]:56789: joined room room1 as alice");
+    }
+
+    #[test]
+    fn join_line_without_a_grant_says_no_user() {
+        let addr = "127.0.0.1:56789".parse().unwrap();
+        assert_eq!(join_line(addr, "room1", None), "[relay] 127.0.0.1:56789: joined room room1");
+    }
+
+    #[test]
+    fn leave_line_names_the_peer_and_room() {
+        let addr = "[2001:db8::1]:56789".parse().unwrap();
+        assert_eq!(leave_line(addr, "room1"), "[relay] [2001:db8::1]:56789: left room room1");
     }
 }

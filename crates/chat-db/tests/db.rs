@@ -43,6 +43,7 @@ fn text(channel: Id, author: Id, body: &str) -> NewMessage {
         reply_to: None,
         mentions: vec![],
         everyone: false,
+        mention_roles: vec![],
         attachments: vec![],
     }
 }
@@ -115,6 +116,29 @@ async fn a_new_space_has_an_owner_and_starter_channels() {
     assert_eq!(db.spaces_of(ana).await.unwrap(), vec![space.id]);
 }
 
+#[tokio::test]
+async fn a_new_space_seeds_admin_and_moderator_roles_that_nobody_holds() {
+    let Some(db) = db().await else { return };
+    let ana = account(&db, "ana").await;
+    let (space, _) = db.create_space(&NewSpace { name: "Club".into(), owner: ana }).await.unwrap();
+    let admin = space.roles.values().into_iter().find(|r| r.name == "Admin").unwrap();
+    let moderator = space.roles.values().into_iter().find(|r| r.name == "Moderator").unwrap();
+    assert_eq!(space.roles.len(), 2, "exactly the seeded roles");
+    assert_eq!(admin.permissions, chat_model::perms::ADMIN, "Admin is the tag alone");
+    assert_eq!(admin.position, 0);
+    assert_eq!(moderator.permissions, chat_model::perms::DEFAULT_MODERATOR);
+    assert_eq!(moderator.position, 1);
+    assert_ne!(admin.id, space.id);
+    assert_ne!(moderator.id, space.id);
+    assert_eq!(admin.colour, Some(0xE74C3C), "the seeded Admin is red");
+    assert_eq!(moderator.colour, Some(0x2ECC71), "the seeded Moderator is green");
+    assert!(!admin.mentionable, "the seeded Admin answers no role ping");
+    assert!(moderator.mentionable, "the seeded Moderator answers a role ping");
+    assert_eq!(db.role_ids(space.id, ana).await.unwrap(), Some(Vec::<Id>::new()), "the owner holds neither");
+    let role = db.create_role(space.id, "Bot", Permission::AddReaction.bit(), None, false).await.unwrap();
+    assert_eq!(role.position, 2, "a hand-made role still lands at the bottom of the seeded ladder");
+}
+
 /// Two people racing for the last use of an invite: exactly one gets in.
 #[tokio::test]
 async fn the_last_use_of_an_invite_goes_to_one_person() {
@@ -165,15 +189,21 @@ async fn roles_are_created_named_and_deleted_with_their_holders() {
     let invite = db.create_invite(space.id, ana, None, None).await.unwrap();
     db.redeem_invite(&invite.code, bob).await.unwrap();
 
-    let role = db.create_role(space.id, "Mod", Permission::ManageMembers.bit()).await.unwrap();
+    let role = db.create_role(space.id, "Mod", Permission::ManageMembers.bit(), Some(0x3498DB), true).await.unwrap();
+    assert_eq!(role.colour, Some(0x3498DB), "the colour the caller sends is the colour stored");
+    assert!(role.mentionable, "the mentionable flag the caller sends is stored");
     db.set_role_ids(space.id, bob, &[role.id]).await.unwrap();
     assert_eq!(db.role_ids(space.id, bob).await.unwrap(), Some(vec![role.id]));
 
-    db.update_role(space.id, role.id, "Moderator", Permission::ManageMembers.bit() | Permission::ManagePins.bit()).await.unwrap();
+    db.update_role(space.id, role.id, "Moderator", Permission::ManageMembers.bit() | Permission::ManagePins.bit(), Some(0x9B59B6), false).await.unwrap();
     let after_update = db.space(space.id).await.unwrap();
     let updated = after_update.roles.get(&role.id).unwrap();
     assert_eq!(updated.name, "Moderator");
     assert_eq!(updated.permissions, Permission::ManageMembers.bit() | Permission::ManagePins.bit());
+    assert_eq!(updated.colour, Some(0x9B59B6), "an update restates the colour exactly as sent");
+    assert!(!updated.mentionable, "an update restates mentionable too");
+    db.update_role(space.id, role.id, "Mod Two", Permission::ManageMembers.bit(), None, true).await.unwrap();
+    assert_eq!(db.space(space.id).await.unwrap().roles.get(&role.id).unwrap().colour, None, "None clears it");
 
     db.set_role_position(space.id, role.id, 2).await.unwrap();
     assert_eq!(
@@ -185,7 +215,7 @@ async fn roles_are_created_named_and_deleted_with_their_holders() {
     db.delete_role(space.id, role.id).await.unwrap();
     let after = db.space(space.id).await.unwrap();
     assert_eq!(db.role_ids(space.id, bob).await.unwrap(), Some(Vec::<Id>::new()));
-    assert!(after.roles.is_empty());
+    assert_eq!(after.roles.len(), 2, "only the seeded roles are left");
 }
 
 #[tokio::test]
@@ -223,16 +253,21 @@ async fn posting_counts_mentions_and_reading_clears_them() {
     let everyone = db.post(&NewMessage { everyone: true, ..text(general, ana, "all") }).await.unwrap();
     assert_eq!(everyone.notified, vec![bob]);
 
-    let reads = db.reads_of(bob).await.unwrap();
-    assert_eq!(reads[&general].mentions, 2);
-    assert_eq!(db.reads_of(ana).await.unwrap()[&general].last_read, Some(everyone.message.id));
-    assert_eq!(db.channel(general).await.unwrap().last_message, Some(everyone.message.id));
+    let watcher = db.create_role(space.id, "Watcher", Permission::ViewChannel.bit(), None, true).await.unwrap();
+    db.set_role_ids(space.id, bob, &[watcher.id]).await.unwrap();
+    let roled = db.post(&NewMessage { mention_roles: vec![watcher.id], ..text(general, ana, "ping") }).await.unwrap();
+    assert_eq!(roled.notified, vec![bob], "a role mention reaches the holders");
 
-    db.mark_read(bob, general, everyone.message.id).await.unwrap();
+    let reads = db.reads_of(bob).await.unwrap();
+    assert_eq!(reads[&general].mentions, 3);
+    assert_eq!(db.reads_of(ana).await.unwrap()[&general].last_read, Some(roled.message.id));
+    assert_eq!(db.channel(general).await.unwrap().last_message, Some(roled.message.id));
+
+    db.mark_read(bob, general, roled.message.id).await.unwrap();
     assert_eq!(db.reads_of(bob).await.unwrap()[&general].mentions, 0);
     // Never backwards.
     let back = db.mark_read(bob, general, posted.message.id).await.unwrap();
-    assert_eq!(back, everyone.message.id);
+    assert_eq!(back, roled.message.id);
 }
 
 #[tokio::test]
@@ -270,7 +305,7 @@ async fn edits_reactions_replies_and_deletes() {
     let reply = db.post(&NewMessage { reply_to: Some(first.id), ..text(general, ana, "re") }).await.unwrap().message;
     assert_eq!(reply.reply_to.as_ref().unwrap().excerpt, "first");
 
-    let edited = db.edit_message(first.id, "first!", &[], false).await.unwrap();
+    let edited = db.edit_message(first.id, "first!", &[], false, &[]).await.unwrap();
     assert!(edited.edited_at.is_some());
     assert!(db.react(first.id, ana, "👍", true).await.unwrap());
     assert!(!db.react(first.id, ana, "👍", true).await.unwrap());
@@ -396,6 +431,43 @@ async fn the_first_into_a_call_keys_it_and_the_last_out_ends_it() {
     assert_ne!(again.room, a.room, "a new instance has a new room, and so a new key");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_people_leaving_at_once_end_the_call() {
+    let Some(db) = db().await else { return };
+    let ana = account(&db, "ana").await;
+    let bob = account(&db, "bob").await;
+    let (space, channels) = db.create_space(&NewSpace { name: "Club".into(), owner: ana }).await.unwrap();
+    let invite = db.create_invite(space.id, ana, None, None).await.unwrap();
+    db.redeem_invite(&invite.code, bob).await.unwrap();
+    let voice = channels.iter().find(|c| c.kind == ChannelKind::Voice).unwrap().id;
+    let da = db.register_device(ana, "laptop", "AAAA").await.unwrap();
+    let dbb = db.register_device(bob, "phone", "BBBB").await.unwrap();
+
+    let mut failed = 0;
+    for round in 0..25 {
+        let ca = chat_db::new_id();
+        let cb = chat_db::new_id();
+        db.open_connection(ca, ana, None, "t").await.unwrap();
+        db.open_connection(cb, bob, None, "t").await.unwrap();
+        db.join_call(ana, voice, ca, da.id).await.unwrap();
+        db.join_call(bob, voice, cb, dbb.id).await.unwrap();
+        let (la, lb) = tokio::join!(db.leave_call(ana), db.leave_call(bob));
+        let la = la.unwrap();
+        let lb = lb.unwrap();
+        let ended = [la, lb].iter().filter(|l| l.as_ref().map(|x| x.ended).unwrap_or(false)).count();
+        let live: Option<Id> = sqlx::query_scalar("SELECT id FROM call_rooms WHERE channel_id = $1 AND ended_at IS NULL")
+            .bind(voice)
+            .fetch_optional(db.pool())
+            .await
+            .unwrap();
+        if ended != 1 || live.is_some() {
+            failed += 1;
+            println!("round {round}: ended_by={ended}, live room left: {}", live.is_some());
+        }
+    }
+    assert_eq!(failed, 0, "simultaneous leaves failed to end the call in {failed} of 25 rounds");
+}
+
 #[tokio::test]
 async fn the_roles_migration_backfills_the_old_ranks() {
     let Ok(base) = std::env::var("CHAT_TEST_DATABASE_URL") else {
@@ -464,4 +536,31 @@ async fn the_snapshot_holds_spaces_conversations_and_people() {
     assert!(s.users.contains_key(&bob));
     assert_eq!(s.relations[&bob], Relation::Outgoing);
     assert!(!s.sidebar(space.id).is_empty());
+}
+
+#[tokio::test]
+async fn pins_are_pinned_listed_counted_and_removed() {
+    let Some(db) = db().await else { return };
+    let ana = account(&db, "ana").await;
+    let (_, channels) = db.create_space(&NewSpace { name: "Club".into(), owner: ana }).await.unwrap();
+    let general = channels.iter().find(|c| c.kind == ChannelKind::Text).unwrap().id;
+    let first = db.post(&text(general, ana, "one")).await.unwrap().message.id;
+    let second = db.post(&text(general, ana, "two")).await.unwrap().message.id;
+
+    assert!(db.pin(first, ana).await.unwrap(), "the first pin is new");
+    assert!(db.pin(second, ana).await.unwrap());
+    assert!(!db.pin(first, ana).await.unwrap(), "pinning twice changes nothing");
+    assert_eq!(db.pin_count(general).await.unwrap(), 2);
+    // Newest pin first: second was pinned after first.
+    assert_eq!(db.pins_of(general).await.unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), vec![second, first]);
+
+    assert!(db.unpin(first).await.unwrap());
+    assert!(!db.unpin(first).await.unwrap(), "unpinning twice changes nothing");
+    assert_eq!(db.pin_count(general).await.unwrap(), 1);
+    assert_eq!(db.pins_of(general).await.unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), vec![second]);
+
+    // Deleting the pinned message takes its pin with it.
+    db.delete_message(second).await.unwrap();
+    assert_eq!(db.pin_count(general).await.unwrap(), 0);
+    assert!(db.pins_of(general).await.unwrap().is_empty());
 }
